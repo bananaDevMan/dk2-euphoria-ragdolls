@@ -1,0 +1,82 @@
+# Euphoria Ragdolls for Door Kickers 2
+
+Physics-driven, Euphoria-style deaths and hit reactions. Cosmetic and client-side only: who gets hit, who dies, AI and
+gameplay are exactly the same as in the unmodded game. Only how bodies move changes.
+
+## What it does
+- **Deaths:** killed humans collapse physically instead of playing a canned clip. Critical (one-shot) kills drop limp
+  on the spot. Other kills drop limp, crumple after a short hold, or buckle on the leg facing the shooter, in
+  proportions set by the Zone weights. The push from the shot depends on the weapon.
+- **Catch the fall:** falling bodies put their arms out toward the ground.
+- **Clutch the wound:** some torso and leg deaths keep a hand on the wound while they go down.
+- **Flinch and stagger:** living humans jolt away from hits. Sustained fire walks them backwards a few steps. Their real
+  position and aim don't change.
+- **Stunned:** flashbangs and frags make humans stagger around dazed, shield their eyes and flail, or duck, for exactly
+  as long as the game's own stun.
+- **Collisions:** bodies collide with walls, furniture and each other, and with dropped weapons and debris.
+
+## Requirements
+- The Door Kickers 2 Modloader (dk2ml). Install it first; see its README.
+- Linux / Steam Deck (Proton): dk2ml needs Microsoft's `dbghelp.dll` and `msdia140.dll` in the game's Proton prefix,
+  plus the launch option `WINEDLLOVERRIDES="dbghelp=n,b" %command%`. Wine's built-in dbghelp reads the game's memory
+  layout wrong. If that happens, this mod notices and switches itself off (`sanity FAILED` in `dk2ml.log`), so it never
+  touches the wrong memory.
+
+## Settings
+Esc menu → Modloader settings → **Euphoria Ragdolls**. Changes apply to the next body; no restart needed.
+- **On/off:** Ragdolls on death, Catch fall, Flinch on hits, Stagger on hits, Stumble when stunned.
+- **Max simulating ragdolls:** how many bodies move at once. Older settled bodies freeze in place.
+- **Hit push:** how hard a killing bullet pushes the hit body part. 1 = realistic (scaled by the weapon).
+- **Zone weights:** for kills that aren't critical hits, how often bodies drop limp, crumple or buckle at the legs.
+- **Joint realism:** keeps hips, spine and neck within human ranges. 200 = tested default.
+- **Clutch wound chance, Flinch strength, Stun duck chance.**
+- **Verbose log:** writes every hit and death to `dk2ml.log`. Turn it on when reporting a bug.
+- **Advanced (physics):** damping, friction, rest threshold, body mass and muscle tone for each body part. The defaults
+  are the tested values. These are also in `settings.ini`, section `[advanced]`, if you'd rather edit the file.
+
+## Reporting a bug
+Turn on Verbose log, reproduce the problem, then send the `dk2ml.log` from the game folder. Lines starting with
+`ragdoll failed` are the interesting ones.
+
+## Not supported
+Multiplayer has not been tested and is not a goal.
+
+## For developers
+- `ragdoll/`: the game-independent physics library (XPBD solver, skeleton, death reactions, flinch, stumble), with unit
+  tests in `tests/` and an offline test harness in `harness/` (`harness --check` runs every scenario).
+- `plugin/Plugin.cpp`: the thin dk2ml adapter (hooks, reading and writing bones, collision queries, settings).
+- `docs/FINDINGS.md`: what we verified about Door Kickers 2's internals (hook points, struct layouts, damage events,
+  collision queries, physics objects). Offsets are for the build named in each section. Useful for any dk2ml mod.
+- Code comments sometimes refer to internal design notes (DESIGN, LOG, RESEARCH, DK2ML) and dk2ml's rules (R1-R28)
+  that are not part of this repo.
+
+### Building
+Needs CMake 3.20+, Ninja, clang and, for the DLL, clang-cl with [xwin](https://github.com/Jake-Shadle/xwin) for the
+Windows SDK (the toolchain expects `xwin splat` output in `~/.xwin`; override with `-DXWIN_DIR=...`). Put the [dk2ml](https://github.com/gabrweu/doorkickers-modloader) v1.2.0 release template (the folder with
+`dk2ml/dk2ml.h` and `tools/symtest.exe`) in `third_party/dk2ml-template/`.
+
+```sh
+# library, tests and harness (Linux)
+cmake -S . -B build-host -G Ninja && cmake --build build-host && ctest --test-dir build-host
+# the plugin DLL
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/clang-cl-xwin.cmake
+cmake --build build
+```
+### Tools (Linux)
+Also needs `wine` (with `winepath`) and, for releases, `bsdtar`.
+- **Wine's built-in dbghelp reads the PDB wrong** (decorated names fail and duplicate types resolve to the wrong
+  layout, so offsets are off). The tools use a dev Wine prefix at `.wine-dev/` with Microsoft's `dbghelp.dll` and
+  `msdia140.dll` (NuGet package `Microsoft.Debugging.Platform.DbgEng`) in `drive_c/windows/system32/`, plus a copy of
+  both in `.wine-dev/native/`. Create it with `WINEPREFIX=$PWD/.wine-dev wineboot -i`, then copy the two DLLs in.
+- `tools/symtest.sh build/dk2_euphoria.dll` dry-runs the DLL against the game's PDB (must print
+  `plugin init returned 0`). `tools/symtest.sh --find "Human_Client::*"` / `--type <T>` look up symbols and layouts.
+- `tools/proton-dbghelp.sh install` puts the same two DLLs into the game's Proton prefix (game closed). The game
+  then needs the launch option `WINEDLLOVERRIDES="dbghelp=n,b" %command%`.
+- `tools/install.sh` dry-runs and copies the mod into the game's `mods_upload` folder. `tools/release.sh <version>`
+  packages a release into `releases/`.
+- Paths default to the standard Steam locations; set `DK2_GAME` (game folder) or `DK2_PREFIX` (Proton prefix) if
+  yours differ.
+
+## License
+MIT, see [LICENSE](LICENSE). Door Kickers 2 is © KillHouse Games; this mod is unofficial and not affiliated with
+KillHouse Games or NaturalMotion.

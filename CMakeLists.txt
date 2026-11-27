@@ -1,0 +1,48 @@
+# Two builds (README.md, Building):
+#   host (Linux clang++): the ragdoll library + tests          cmake -S . -B build-host -G Ninja && ctest --test-dir build-host
+#   win  (clang-cl + xwin): the dk2ml plugin DLL                cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+#                                                                 -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/clang-cl-xwin.cmake
+cmake_minimum_required(VERSION 3.20)
+project(dk2_euphoria VERSION 1.0.1 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_library(ragdoll STATIC ragdoll/skeleton.cpp ragdoll/xpbd.cpp ragdoll/ragdoll.cpp ragdoll/flinch.cpp ragdoll/stumble.cpp)
+target_include_directories(ragdoll PUBLIC ragdoll)
+
+if(WIN32)
+    if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "Door Kickers 2 is 64-bit; configure with an x64 toolchain")
+    endif()
+    # static CRT (template convention); Release only (R21)
+    set_property(TARGET ragdoll PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    set(DK2ML_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dk2ml-template/dk2ml" CACHE PATH "dk2ml.h/.hpp")
+    add_library(dk2_euphoria SHARED plugin/Plugin.cpp)
+    set_property(TARGET dk2_euphoria PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    target_include_directories(dk2_euphoria PRIVATE "${DK2ML_INCLUDE}")
+    target_compile_definitions(dk2_euphoria PRIVATE UNICODE _UNICODE)
+    target_link_libraries(dk2_euphoria PRIVATE ragdoll user32)
+    # dev tools (devcmd.txt GUI driving, LOG F): never in a normal build; configure a separate dev build with -DDK2_DEV_TOOLS=ON
+    option(DK2_DEV_TOOLS "devcmd.txt GUI driving (dev builds only)" OFF)
+    if(DK2_DEV_TOOLS)
+        target_compile_definitions(dk2_euphoria PRIVATE DK2_DEV_TOOLS)
+    endif()
+else()
+    enable_testing()
+    add_executable(test_math_skeleton tests/test_math_skeleton.cpp)
+    target_link_libraries(test_math_skeleton PRIVATE ragdoll)
+    add_test(NAME math_skeleton COMMAND test_math_skeleton)
+    add_executable(test_xpbd tests/test_xpbd.cpp)
+    target_link_libraries(test_xpbd PRIVATE ragdoll)
+    add_test(NAME xpbd COMMAND test_xpbd)
+    add_executable(test_flinch tests/test_flinch.cpp)
+    target_link_libraries(test_flinch PRIVATE ragdoll)
+    add_test(NAME flinch COMMAND test_flinch)
+    add_executable(test_stumble tests/test_stumble.cpp)
+    target_link_libraries(test_stumble PRIVATE ragdoll)
+    add_test(NAME stumble COMMAND test_stumble)
+    add_executable(harness harness/harness.cpp)
+    target_link_libraries(harness PRIVATE ragdoll)
+    add_test(NAME harness_m2 COMMAND harness --check)
+endif()

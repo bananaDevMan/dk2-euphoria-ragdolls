@@ -1,0 +1,15 @@
+build/
+*.obj
+*.dll
+*.pdb
+*.lib
+*.exp
+third_party/
+symtest.log
+*.log
+.wine-dev/
+build/
+build-host/
+build-dev/
+releases/
+backup/

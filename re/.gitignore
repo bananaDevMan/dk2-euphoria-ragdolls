@@ -1,0 +1,4 @@
+# game dumps/disassembly stay out of git (FINDINGS R25)
+*
+!.gitignore
+!xref.py

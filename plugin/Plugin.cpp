@@ -24,7 +24,7 @@
 #include "rdmath.h"
 #include "skeleton.h"
 
-DK2ML_PLUGIN_MANIFEST(1, "Euphoria Ragdolls", "1.1.0", "bananaDevMan", "", 113);
+DK2ML_PLUGIN_MANIFEST(1, "Euphoria Ragdolls", "1.2.0", "bananaDevMan", "", 113);
 
 namespace {
 
@@ -157,8 +157,8 @@ float g_wCns = 0.20f, g_wTorso = 0.55f, g_wLegs = 0.25f; // death zone weights (
 bool g_catchFall = true; // DESIGN M4a
 #ifdef DK2_DEV_TOOLS
 int g_devCommands = 0;  // dev builds only (ini devCommands=1): devcmd.txt drives GUI items by name (LOG F)
+int g_shadowTest = 0; // dev builds only (ini shadowTest=N, no menu): N invisible test ragdolls from living humans (LOG F)
 #endif
-int g_shadowTest = 0; // dev only (ini shadowTest=N, no menu): N invisible test ragdolls from living humans (LOG F)
 float g_clutchChance = 0.6f; // DESIGN M4b: share of torso/leg deaths where one hand goes to the wound
 bool g_flinch = true;          // DESIGN M3b: living humans jolt on non-lethal hits
 float g_flinchStrength = 1.0f; // M3b menu slider (0 = off)
@@ -171,7 +171,87 @@ float g_residualTone = 0.05f; // DESIGN M8: muscle tone left after the death rea
 float g_residualEnd = 3.0f;   // M8: s after death when that tone is gone
 float g_shoulderK = 50.0f;    // M8: shoulder end-range resistance, N·m/rad; 0 = off
 float g_fenceChance = 0.5f;   // DESIGN M9: share of head-shot deaths that tense the arms ("fencing response") first
+float g_blastForce = 1.0f;    // DESIGN M11: explosive deaths pushed away from the blast; 0 = passive collapse
 std::wstring g_settingsFile;
+// One row per main menu setting, in menu order: ini key ([settings]), control, range. Drives load, save, the menu
+// and Reset to defaults. Ini-only keys (flinchFallbackMs, dev keys) are read by hand in LoadSettings.
+struct Setting {
+    const wchar_t* key;
+    DK2ML_OptionType type; // BOOL (bool*), INT (int*) or FLOAT (float*)
+    void* v;
+    const char* name;
+    const char* tip;
+    float lo = 0, hi = 0;
+    const char* fmt = nullptr;
+};
+const Setting kSettings[] = {
+    {L"enabled", DK2ML_OPTION_BOOL, &g_enabled, "Ragdolls on death",
+     "Killed humans collapse physically instead of playing a canned death clip"},
+    {L"maxActive", DK2ML_OPTION_INT, &g_maxActive, "Max simulating ragdolls",
+     "More at once costs CPU; the oldest freeze in place", 1, 16, "%d"},
+    {L"catchFall", DK2ML_OPTION_BOOL, &g_catchFall, "Catch fall",
+     "Falling bodies put their arms out toward the ground (not on head/spine deaths)"},
+    {L"flinch", DK2ML_OPTION_BOOL, &g_flinch, "Flinch on hits",
+     "Living humans jolt away from non-lethal hits, as long as the game's own hurt clip"},
+    {L"stumble", DK2ML_OPTION_BOOL, &g_stumble, "Stumble when stunned",
+     "Flashbangs and frags: stunned humans stagger around dazed, shield their eyes and flail, or duck, as long as the "
+     "game's stun"},
+    {L"stagger", DK2ML_OPTION_BOOL, &g_stagger, "Stagger on hits",
+     "GTA IV style: hits push living humans back a step; fast fire stacks and walks them backwards. Their real position "
+     "and aim don't change"},
+    {L"hitImpulse", DK2ML_OPTION_FLOAT, &g_hitImpulse, "Hit push",
+     "Speed a killing bullet adds to the hit body part, per 10 of the weapon's force. At 1.0: 416 0.1, pistol 0.2, "
+     "shotgun 0.3, sniper 0.5, AK 0.6 m/s. 1 = realistic default", 0, 3, "%.2f m/s"},
+    {L"zoneCns", DK2ML_OPTION_FLOAT, &g_wCns, "Zone weight: head/spine",
+     "Non-crit deaths: share that drop instantly limp (crit kills always do)", 0, 1, "%.2f"},
+    {L"zoneTorso", DK2ML_OPTION_FLOAT, &g_wTorso, "Zone weight: torso",
+     "Non-crit deaths: share that crumple after a short hold", 0, 1, "%.2f"},
+    {L"zoneLegs", DK2ML_OPTION_FLOAT, &g_wLegs, "Zone weight: legs",
+     "Non-crit deaths: share that buckle on the leg facing the shooter", 0, 1, "%.2f"},
+    {L"softLimitK", DK2ML_OPTION_FLOAT, &g_softLimitK, "Joint realism (soft limits)",
+     "Pulls hips, spine and neck back toward human ranges. 0 = off; 200 = default (tested)", 0, 1000, "%.0f"},
+    {L"residualTone", DK2ML_OPTION_FLOAT, &g_residualTone, "Muscle tone after death",
+     "Share of muscle tone kept after the death reaction, fading out over the time below. More = limbs resist more, "
+     "less floppy. 0 = off (v1.0 feel); 0.05 = default", 0, 0.3f, "%.2f"},
+    {L"residualEnd", DK2ML_OPTION_FLOAT, &g_residualEnd, "Muscle fade time",
+     "Seconds after death when the remaining tone is gone. 3 = default", 1, 5, "%.1f s"},
+    {L"shoulderK", DK2ML_OPTION_FLOAT, &g_shoulderK, "Shoulder resistance",
+     "Shoulders stiffen in the last 10° before their limit instead of stopping dead. 0 = off; 50 = default", 0, 200,
+     "%.0f"},
+    {L"fenceChance", DK2ML_OPTION_FLOAT, &g_fenceChance, "Head-shot tensing chance",
+     "Share of head-shot deaths where the arms go rigid for 1-3 s (one out, one bent) and then relax over 2 s. Seen "
+     "after head impacts; artistic licence for gunshots. 0 = off", 0, 1, "%.2f"},
+    {L"clutchChance", DK2ML_OPTION_FLOAT, &g_clutchChance, "Clutch wound chance",
+     "Share of torso/leg deaths where one hand goes to the wound. 0 = off", 0, 1, "%.2f"},
+    {L"flinchStrength", DK2ML_OPTION_FLOAT, &g_flinchStrength, "Flinch strength",
+     "How hard living humans jolt and stagger on a hit. 1 = default; the jolt is capped at 35° of spine bend. Stun "
+     "reactions are not scaled", 0, 2, "%.2f"},
+    {L"blastForce", DK2ML_OPTION_FLOAT, &g_blastForce, "Explosion force",
+     "How hard grenades, rockets, vests and charges push the bodies they kill, from the game's own blast force and "
+     "distance (capped at 4.5 m/s). 1 = default; 0 = bodies just collapse", 0, 2, "%.2f"},
+    {L"duckChance", DK2ML_OPTION_FLOAT, &g_duckChance, "Stun duck chance",
+     "Share of stunned humans that duck instead of stumbling", 0, 1, "%.2f"},
+    {L"verboseLog", DK2ML_OPTION_BOOL, &g_verbose, "Verbose log",
+     "Log every hit, death and ragdoll to dk2ml.log (for bug reports). Errors are always logged"},
+};
+constexpr size_t kSettingCount = sizeof(kSettings) / sizeof(kSettings[0]);
+float GetSetting(const Setting& s)
+{
+    return s.type == DK2ML_OPTION_BOOL  ? float(*static_cast<bool*>(s.v))
+           : s.type == DK2ML_OPTION_INT ? float(*static_cast<int*>(s.v))
+                                        : *static_cast<float*>(s.v);
+}
+void SetSetting(const Setting& s, float x)
+{
+    if (s.type == DK2ML_OPTION_BOOL) *static_cast<bool*>(s.v) = x != 0;
+    else if (s.type == DK2ML_OPTION_INT) *static_cast<int*>(s.v) = int(x);
+    else *static_cast<float*>(s.v) = x;
+}
+// Reset to defaults: copied at static init, before LoadSettings, i.e. the literals above
+struct SettingDefaults {
+    float v[kSettingCount];
+    SettingDefaults() { for (size_t i = 0; i < kSettingCount; ++i) v[i] = GetSetting(kSettings[i]); }
+} const kDefaults;
 
 float IniFloat(const wchar_t* key, float def, float lo, float hi)
 {
@@ -190,19 +270,10 @@ void SaveSettings(const DK2ML_Option*, void*)
     if (g_settingsFile.empty()) {
         return;
     }
-    WritePrivateProfileStringW(L"settings", L"enabled", g_enabled ? L"1" : L"0", g_settingsFile.c_str());
-    WritePrivateProfileStringW(L"settings", L"verboseLog", g_verbose ? L"1" : L"0", g_settingsFile.c_str());
-    WritePrivateProfileStringW(L"settings", L"maxActive", std::to_wstring(g_maxActive).c_str(), g_settingsFile.c_str());
-    WritePrivateProfileStringW(L"settings", L"catchFall", g_catchFall ? L"1" : L"0", g_settingsFile.c_str());
-    WritePrivateProfileStringW(L"settings", L"flinch", g_flinch ? L"1" : L"0", g_settingsFile.c_str());
-    WritePrivateProfileStringW(L"settings", L"stumble", g_stumble ? L"1" : L"0", g_settingsFile.c_str());
-    WritePrivateProfileStringW(L"settings", L"stagger", g_stagger ? L"1" : L"0", g_settingsFile.c_str());
-    const std::pair<const wchar_t*, float> floats[] = {
-        {L"hitImpulse", g_hitImpulse}, {L"zoneCns", g_wCns}, {L"zoneTorso", g_wTorso}, {L"zoneLegs", g_wLegs},
-        {L"softLimitK", g_softLimitK}, {L"clutchChance", g_clutchChance}, {L"flinchStrength", g_flinchStrength}, {L"duckChance", g_duckChance},
-        {L"residualTone", g_residualTone}, {L"residualEnd", g_residualEnd}, {L"shoulderK", g_shoulderK}, {L"fenceChance", g_fenceChance}};
-    for (const auto& f : floats) {
-        WritePrivateProfileStringW(L"settings", f.first, std::to_wstring(f.second).c_str(), g_settingsFile.c_str());
+    for (const Setting& k : kSettings) { // bools as 1/0, ints as integers, floats as before (to_wstring)
+        std::wstring v = k.type == DK2ML_OPTION_FLOAT ? std::to_wstring(*static_cast<float*>(k.v))
+                                                      : std::to_wstring(int(GetSetting(k)));
+        WritePrivateProfileStringW(L"settings", k.key, v.c_str(), g_settingsFile.c_str());
     }
 }
 
@@ -242,11 +313,16 @@ void SaveAdvanced(const DK2ML_Option*, void*)
     }
 }
 
-void LoadAdvanced()
+Advanced AdvDefaults()
 {
     const rd::RagdollParams d;
-    g_adv = {float(d.solver.linearDamping), float(d.solver.angularDamping), float(d.solver.staticFriction),
-             float(d.solver.dynamicFriction), float(d.sleepEnergyPerKg), float(d.massKg), {1, 1, 1, 1}};
+    return {float(d.solver.linearDamping), float(d.solver.angularDamping), float(d.solver.staticFriction),
+            float(d.solver.dynamicFriction), float(d.sleepEnergyPerKg), float(d.massKg), {1, 1, 1, 1}};
+}
+
+void LoadAdvanced()
+{
+    g_adv = AdvDefaults();
     if (g_settingsFile.empty()) {
         return; // no config dir: defaults, never write (an empty path would write win.ini)
     }
@@ -272,6 +348,15 @@ void LoadAdvanced()
     if (g_adv.dFric > g_adv.sFric) {
         g_api->Log("advanced dynamicFriction %g is above staticFriction %g: using %g", g_adv.dFric, g_adv.sFric, g_adv.sFric);
     }
+}
+
+void ResetDefaults(const DK2ML_Option*, void*)
+{
+    for (size_t i = 0; i < kSettingCount; ++i) SetSetting(kSettings[i], kDefaults.v[i]);
+    g_adv = AdvDefaults();
+    SaveSettings(nullptr, nullptr);
+    SaveAdvanced(nullptr, nullptr);
+    g_api->Log("settings reset to defaults");
 }
 
 // The ragdoll parameters for one body (real deaths and the shadow test).
@@ -304,33 +389,21 @@ void LoadSettings()
         return;
     }
     g_settingsFile = std::wstring(g_api->GetConfigDir()) + L"settings.ini";
-    g_enabled = GetPrivateProfileIntW(L"settings", L"enabled", g_enabled, g_settingsFile.c_str()) != 0;
-    g_verbose = GetPrivateProfileIntW(L"settings", L"verboseLog", g_verbose, g_settingsFile.c_str()) != 0;
-    g_maxActive = GetPrivateProfileIntW(L"settings", L"maxActive", g_maxActive, g_settingsFile.c_str());
-    g_maxActive = g_maxActive < 1 ? 1 : g_maxActive > 16 ? 16 : g_maxActive;
-    g_hitImpulse = IniFloat(L"hitImpulse", g_hitImpulse, 0, 3);
-    g_wCns = IniFloat(L"zoneCns", g_wCns, 0, 1);
-    g_wTorso = IniFloat(L"zoneTorso", g_wTorso, 0, 1);
-    g_wLegs = IniFloat(L"zoneLegs", g_wLegs, 0, 1);
-    g_softLimitK = IniFloat(L"softLimitK", g_softLimitK, 0, 1000);
-    g_clutchChance = IniFloat(L"clutchChance", g_clutchChance, 0, 1);
-    g_residualTone = IniFloat(L"residualTone", g_residualTone, 0, 0.3f);
-    g_residualEnd = IniFloat(L"residualEnd", g_residualEnd, 1, 5);
-    g_shoulderK = IniFloat(L"shoulderK", g_shoulderK, 0, 200);
-    g_fenceChance = IniFloat(L"fenceChance", g_fenceChance, 0, 1);
-    g_flinch = GetPrivateProfileIntW(L"settings", L"flinch", g_flinch, g_settingsFile.c_str()) != 0;
-    g_flinchStrength = IniFloat(L"flinchStrength", g_flinchStrength, 0, 2);
-    g_stumble = GetPrivateProfileIntW(L"settings", L"stumble", g_stumble, g_settingsFile.c_str()) != 0;
-    g_stagger = GetPrivateProfileIntW(L"settings", L"stagger", g_stagger, g_settingsFile.c_str()) != 0;
-    g_duckChance = IniFloat(L"duckChance", g_duckChance, 0, 1);
+    for (const Setting& k : kSettings) {
+        if (k.type == DK2ML_OPTION_FLOAT) {
+            SetSetting(k, IniFloat(k.key, GetSetting(k), k.lo, k.hi));
+            continue;
+        }
+        int v = GetPrivateProfileIntW(L"settings", k.key, int(GetSetting(k)), g_settingsFile.c_str());
+        SetSetting(k, float(k.type == DK2ML_OPTION_BOOL ? v != 0 : std::clamp(v, int(k.lo), int(k.hi))));
+    }
     g_flinchFallbackMs = GetPrivateProfileIntW(L"settings", L"flinchFallbackMs", g_flinchFallbackMs, g_settingsFile.c_str());
     g_flinchFallbackMs = g_flinchFallbackMs < 100 ? 100 : g_flinchFallbackMs > 1000 ? 1000 : g_flinchFallbackMs;
-    g_shadowTest = GetPrivateProfileIntW(L"settings", L"shadowTest", 0, g_settingsFile.c_str());
 #ifdef DK2_DEV_TOOLS
     g_devCommands = GetPrivateProfileIntW(L"settings", L"devCommands", 0, g_settingsFile.c_str());
-#endif
+    g_shadowTest = GetPrivateProfileIntW(L"settings", L"shadowTest", 0, g_settingsFile.c_str());
     g_shadowTest = g_shadowTest < 0 ? 0 : g_shadowTest > 8 ? 8 : g_shadowTest;
-    g_catchFall = GetPrivateProfileIntW(L"settings", L"catchFall", g_catchFall, g_settingsFile.c_str()) != 0;
+#endif
     LoadAdvanced();
 }
 
@@ -338,73 +411,11 @@ void AddOptions()
 {
     DK2ML_Option header = {sizeof(DK2ML_Option), DK2ML_OPTION_HEADER, "Euphoria Ragdolls"};
     g_api->AddOption(&header);
-    DK2ML_Option enabled = {sizeof(DK2ML_Option), DK2ML_OPTION_BOOL, "Ragdolls on death",
-                            "Killed humans collapse physically instead of playing a canned death clip", &g_enabled};
-    enabled.onChange = SaveSettings;
-    g_api->AddOption(&enabled);
-    DK2ML_Option maxActive = {sizeof(DK2ML_Option), DK2ML_OPTION_INT, "Max simulating ragdolls",
-                              "More at once costs CPU; the oldest freeze in place", &g_maxActive, 1, 16, "%d"};
-    maxActive.onChange = SaveSettings;
-    g_api->AddOption(&maxActive);
-    DK2ML_Option catchOpt = {sizeof(DK2ML_Option), DK2ML_OPTION_BOOL, "Catch fall",
-                             "Falling bodies put their arms out toward the ground (not on head/spine deaths)", &g_catchFall};
-    catchOpt.onChange = SaveSettings;
-    g_api->AddOption(&catchOpt);
-    DK2ML_Option flinchOpt = {sizeof(DK2ML_Option), DK2ML_OPTION_BOOL, "Flinch on hits",
-                              "Living humans jolt away from non-lethal hits, as long as the game's own hurt clip", &g_flinch};
-    flinchOpt.onChange = SaveSettings;
-    g_api->AddOption(&flinchOpt);
-    DK2ML_Option stumbleOpt = {sizeof(DK2ML_Option), DK2ML_OPTION_BOOL, "Stumble when stunned",
-                               "Flashbangs and frags: stunned humans stagger around dazed, shield their eyes and flail, "
-                               "or duck, as long as the game's stun", &g_stumble};
-    stumbleOpt.onChange = SaveSettings;
-    g_api->AddOption(&stumbleOpt);
-    DK2ML_Option staggerOpt = {sizeof(DK2ML_Option), DK2ML_OPTION_BOOL, "Stagger on hits",
-                               "GTA IV style: hits push living humans back a step; fast fire stacks and walks them "
-                               "backwards. Their real position and aim don't change", &g_stagger};
-    staggerOpt.onChange = SaveSettings;
-    g_api->AddOption(&staggerOpt);
-    struct F {
-        const char* name;
-        const char* tip;
-        float* v;
-        float max;
-        const char* fmt;
-        float lo = 0;
-    };
-    const F floats[] = {
-        {"Hit push", "Speed a killing bullet adds to the hit body part, per 10 of the weapon's force. At 1.0: 416 0.1, pistol 0.2, "
-         "shotgun 0.3, sniper 0.5, AK 0.6 m/s. 1 = realistic default", &g_hitImpulse,
-         3, "%.2f m/s"},
-        {"Zone weight: head/spine", "Non-crit deaths: share that drop instantly limp (crit kills always do)", &g_wCns, 1,
-         "%.2f"},
-        {"Zone weight: torso", "Non-crit deaths: share that crumple after a short hold", &g_wTorso, 1, "%.2f"},
-        {"Zone weight: legs", "Non-crit deaths: share that buckle on the leg facing the shooter", &g_wLegs, 1, "%.2f"},
-        {"Joint realism (soft limits)", "Pulls hips, spine and neck back toward human ranges. 0 = off; 200 = default (tested)",
-         &g_softLimitK, 1000, "%.0f"},
-        {"Muscle tone after death", "Share of muscle tone kept after the death reaction, fading out over the time below. "
-         "More = limbs resist more, less floppy. 0 = off (v1.0 feel); 0.05 = default", &g_residualTone, 0.3f, "%.2f"},
-        {"Muscle fade time", "Seconds after death when the remaining tone is gone. 3 = default", &g_residualEnd, 5,
-         "%.1f s", 1},
-        {"Shoulder resistance", "Shoulders stiffen in the last 10° before their limit instead of stopping dead. 0 = off; "
-         "50 = default", &g_shoulderK, 200, "%.0f"},
-        {"Head-shot tensing chance", "Share of head-shot deaths where the arms go rigid for 1-3 s (one out, one bent) "
-         "and then relax over 2 s. Seen after head impacts; artistic licence for gunshots. 0 = off", &g_fenceChance, 1, "%.2f"},
-        {"Clutch wound chance", "Share of torso/leg deaths where one hand goes to the wound. 0 = off", &g_clutchChance, 1,
-         "%.2f"},
-        {"Flinch strength", "How hard living humans jolt and stagger on a hit. 1 = default; the jolt is capped at 35° of spine bend. Stun reactions are not scaled", &g_flinchStrength,
-         2, "%.2f"},
-        {"Stun duck chance", "Share of stunned humans that duck instead of stumbling", &g_duckChance, 1, "%.2f"},
-    };
-    for (const F& f : floats) {
-        DK2ML_Option o = {sizeof(DK2ML_Option), DK2ML_OPTION_FLOAT, f.name, f.tip, f.v, f.lo, f.max, f.fmt};
+    for (const Setting& k : kSettings) {
+        DK2ML_Option o = {sizeof(DK2ML_Option), k.type, k.name, k.tip, k.v, k.lo, k.hi, k.fmt};
         o.onChange = SaveSettings;
         g_api->AddOption(&o);
     }
-    DK2ML_Option verbose = {sizeof(DK2ML_Option), DK2ML_OPTION_BOOL, "Verbose log",
-                            "Log every hit, death and ragdoll to dk2ml.log (for bug reports). Errors are always logged", &g_verbose};
-    verbose.onChange = SaveSettings;
-    g_api->AddOption(&verbose);
     DK2ML_Option adv = {sizeof(DK2ML_Option), DK2ML_OPTION_HEADER, "Advanced (physics)"};
     g_api->AddOption(&adv);
     for (const AdvKey& k : kAdv) { // DESIGN M5: the [advanced] keys; a change applies to the next ragdoll
@@ -412,6 +423,10 @@ void AddOptions()
         o.onChange = SaveAdvanced;
         g_api->AddOption(&o);
     }
+    DK2ML_Option reset = {sizeof(DK2ML_Option), DK2ML_OPTION_BUTTON, "Reset to defaults",
+                          "Sets every setting above back to its default and saves. Reopen this screen to see the new values"};
+    reset.onChange = ResetDefaults;
+    g_api->AddOption(&reset);
 }
 
 // --- game access helpers (main thread) ---
@@ -592,6 +607,7 @@ struct LastHit {
     float damage;
     float force; // per-weapon (FINDINGS: constant per weapon), scales the death push (DESIGN M5)
     bool crit; // logged on ragdoll start: does crit mark only some kills? (user request 2026-11-26, FINDINGS §12)
+    bool heavy; // DAMAGE_EXPLOSIVE: inner band of rockets/vests/charges (DESIGN M11)
 };
 LastHit g_lastHits[128];
 int g_lastHitCount = 0;
@@ -1058,7 +1074,7 @@ void QueueFlinch(void* h, const void* d, bool explosive)
         // poses, FlinchFrame first) starts with the stagger's momentum and falls back (DESIGN M7; no new entry)
         Flincher* fl = FindFlincher(h);
         // (a real death with a ragdoll coming, once: not downed humans, not canned-death corpses; reviewer M7)
-        if (fl && IsDead(h) && g_enabled && !fl->killShoved && fl->st.Active() && g_stagger && !explosive && stun <= 150 &&
+        if (fl && IsDead(h) && g_enabled && !fl->killShoved && fl->st.Active() && g_stagger && !explosive && !D_shield(d) && stun <= 150 &&
             g_flinchStrength > 0) {
             fl->killShoved = true;
             Vec3 hp = D_hitPos(d), fp = D_fromPos(d);
@@ -1091,7 +1107,8 @@ void QueueFlinch(void* h, const void* d, bool explosive)
                    anim ? anim : "");
         return;
     }
-    if ((!g_flinch && !g_stagger) || g_flinchStrength <= 0 || explosive) {
+    // DESIGN M10: a shield stop (damage 0, the game plays no hurt anim, FINDINGS "Shield hits") keeps the shield up
+    if ((!g_flinch && !g_stagger) || g_flinchStrength <= 0 || explosive || D_shield(d)) {
         return;
     }
     Flincher* fl = EntryFor(h);
@@ -1321,7 +1338,8 @@ void StartRagdoll(Tracked& t, void* sk)
     rd::V3 push{};
     double severity = 0;
     int crit = -1, hitDmg = -1; // -1: no hit on record
-    // explosive: passive until fromPos = blast origin is VERIFIED (DESIGN §4)
+    rd::V3 blast{}; // DESIGN M11
+    // explosive deaths: the blast push below (zone none, limp)
     if (const LastHit* hit = FindHit(t.human); hit && !hit->explosive && t.startMs - hit->timeMs <= 1000) {
         crit = hit->crit;
         hitDmg = int(hit->damage);
@@ -1344,6 +1362,12 @@ void StartRagdoll(Tracked& t, void* sk)
                 VLog("fence h=%p arm=%s hold=%.2fs", t.human, arm == rd::UpperArmL ? "L" : "R", hold);
             }
         }
+    } else if (hit && hit->explosive && t.startMs - hit->timeMs <= 1000 && g_blastForce > 0) {
+        // DESIGN M11: fromPos = blast origin, force = the game's F/max(1,d²) (FINDINGS "Shield hits and blast damage")
+        Vec3 o = E_origin(t.human);
+        blast = rd::BlastVelocity({double(o.x - hit->fromPos.x), 0, double(o.z - hit->fromPos.z)}, hit->force,
+                                  hit->heavy, g_blastForce);
+        t.rag.AddVelocity(blast);
     }
     t.origin0 = E_origin(t.human);
     ++g_stats.started;
@@ -1352,10 +1376,10 @@ void StartRagdoll(Tracked& t, void* sk)
     int behindSeg = -1, behind = t.rag.StartBehind(&bw, &behindSeg); // LOG F: limb starting inside/through geometry
     VLog("ragdoll start h=%p anim=%s nodes=%d floorY=%.3f dt1=%.3fs active=%d tracked=%zu zone=%s "
                "push=(%.2f,%.2f) sev=%.2f blend=%.1fm/s rest=%d crit=%d dmg=%d startBehind=%d(seg %d) "
-               "yaw entity pre/die/start %.0f/%.0f/%.0f bodyRel die/start %.0f/%.0f",
+               "yaw entity pre/die/start %.0f/%.0f/%.0f bodyRel die/start %.0f/%.0f blast=(%.2f,%.2f,%.2f)",
                t.human, PrimaryAnimName(t.human), t.n, t.floorY, dt1, ActiveCount(), g_tracked.size(),
                kZone[int(zone)], push.x, push.z, severity, t.rag.BlendSpeed(), t.rag.StartedAtRest(), crit, hitDmg, behind,
-               behindSeg, t.entYawPre, t.entYawDie, EntityYaw(t.human), t.relYawDie, BodyRelYaw(t.human));
+               behindSeg, t.entYawPre, t.entYawDie, EntityYaw(t.human), t.relYawDie, BodyRelYaw(t.human), blast.x, blast.y, blast.z);
 }
 
 // One log line with the contact planes (normal|d|mask) of a ragdoll, for blow-up forensics (LOG F)
@@ -1569,7 +1593,7 @@ int TakeDamagePre(DK2ML_Regs* regs, void*)
         rec = &g_lastHits[g_lastHitCount++];
     }
     if (rec) {
-        *rec = {h, now, explosive, D_fromPos(d), D_hitPos(d), D_damage(d), D_force(d), D_crit(d)};
+        *rec = {h, now, explosive, D_fromPos(d), D_hitPos(d), D_damage(d), D_force(d), D_crit(d), type == DmgExplosive.Get()};
     }
     QueueFlinch(h, d, explosive);
 
@@ -1685,6 +1709,7 @@ void NetStateReadPost(DK2ML_Regs* regs, void*)
     }
 }
 
+#ifdef DK2_DEV_TOOLS
 // --- shadow test (dev only, LOG F): invisible ragdolls from living humans' poses, in the real map geometry ---
 // Nothing is written to the game: no bones, no gameplay. Each run starts from a living human's last two poses, gets a
 // random death reaction like a real death, and is simulated against the client collision world until it sleeps,
@@ -1826,7 +1851,6 @@ void ShadowFrame()
     }
 }
 
-#ifdef DK2_DEV_TOOLS
 // --- dev command file (dev builds + ini devCommands=1, LOG F): drive the game's menus by GUI item name from outside.
 // Clicking GUI items is input injection (it can give orders), so it is compiled out of normal builds. ---
 // <config dir>devcmd.txt, one command per line: "click NAME", "find NAME", "tree NAME|- DEPTH". Read, run, deleted.
@@ -1917,8 +1941,8 @@ void OnFrame(const DK2ML_Event*, void*)
 {
 #ifdef DK2_DEV_TOOLS
     DevCommands();
-#endif
     ShadowFrame();
+#endif
     g_stats.maxRaysPerFrame = std::max(g_stats.maxRaysPerFrame, g_stats.raysThisFrame);
     g_stats.raysThisFrame = 0;
     if (!g_enabled && !g_tracked.empty()) {
@@ -1950,8 +1974,10 @@ void OnStateChanged(const DK2ML_Event* e, void*)
         g_needInventoryLog = true;
         ResetMission();
         ResetRagdolls("state -> running");
+#ifdef DK2_DEV_TOOLS
         g_shadows.clear();
         g_shadowStats = {};
+#endif
     } else if (e->oldState == StateRunning.Get()) {
         g_api->Log("mission over: hits=%d deaths=%d ragdolls started=%d failed=%d skipped=%d evicted=%d maxStepUs=%.0f "
                    "maxRaysPerFrame=%d humanRayCandidates=%d (human shapes near our rays, skipped) maxNeighbours=%d",
@@ -1962,9 +1988,11 @@ void OnStateChanged(const DK2ML_Event* e, void*)
                    g_flinchStats.started, g_flinchStats.fromClip, g_flinchStats.fallback, g_flinchStats.dropped,
                    g_flinchStats.noRig, g_flinchStats.stuns, g_flinchStats.ducks, g_flinchStats.walls);
         g_inMission = false;
+#ifdef DK2_DEV_TOOLS
         g_shadows.clear();
         g_api->Log("shadow stats: runs=%d slept=%d failed=%d timeout=%d (frozen at 8 s %d) lost=%d", g_shadowStats.runs, g_shadowStats.slept,
                    g_shadowStats.failed, g_shadowStats.timeout, g_shadowStats.frozen, g_shadowStats.lost);
+#endif
         ResetMission();
         ResetRagdolls("state left running");
     }
@@ -2052,9 +2080,9 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo*)
     }
     AddOptions();
     api->Log("ready: M7 stagger %d + M6 stumble %d (duck %.2f) + M3b flinch %d (strength %.2f, fallback %dms) + crit=limp + fix E + M4b clutch + M4a catchfall + M2c + M3a, game version %u, enabled %d, max simulating %d, hitImpulse "
-             "%.2f, zones cns/torso/legs %.2f/%.2f/%.2f, softLimitK %.0f, catchFall %d, clutchChance %.2f, shadowTest %d",
+             "%.2f, zones cns/torso/legs %.2f/%.2f/%.2f, softLimitK %.0f, catchFall %d, clutchChance %.2f, blastForce %.2f",
              g_stagger ? 1 : 0, g_stumble ? 1 : 0, g_duckChance, g_flinch ? 1 : 0, g_flinchStrength, g_flinchFallbackMs, api->GetGameVersion(), g_enabled ? 1 : 0, g_maxActive, g_hitImpulse, g_wCns, g_wTorso, g_wLegs, g_softLimitK,
-             g_catchFall ? 1 : 0, g_clutchChance, g_shadowTest);
+             g_catchFall ? 1 : 0, g_clutchChance, g_blastForce);
     api->Log("advanced: linearDamping %.3f angularDamping %.3f friction %.2f/%.2f sleepThreshold %.4f bodyMassKg %.0f "
              "tone head/trunk/arms/legs %.2f/%.2f/%.2f/%.2f", g_adv.linDamp, g_adv.angDamp, g_adv.sFric, g_adv.dFric,
              g_adv.sleep, g_adv.mass, g_adv.tone[0], g_adv.tone[1], g_adv.tone[2], g_adv.tone[3]);

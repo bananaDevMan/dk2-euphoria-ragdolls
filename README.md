@@ -10,7 +10,9 @@ gameplay are exactly the same as in the unmodded game. Only how bodies move chan
 - **Catch the fall:** falling bodies put their arms out toward the ground.
 - **Clutch the wound:** some torso and leg deaths keep a hand on the wound while they go down.
 - **Flinch and stagger:** living humans jolt away from hits. Sustained fire walks them backwards a few steps. Their real
-  position and aim don't change.
+  position and aim don't change. Bullets stopped by a shield don't stagger, so the shield stays up.
+- **Explosions:** blast kills are pushed away from the explosion. Frags give a short shove; rockets, suicide vests and
+  breaching charges throw harder. Strength follows the game's own blast force and distance.
 - **Stunned:** flashbangs and frags make humans stagger around dazed, shield their eyes and flail, or duck, for exactly
   as long as the game's own stun.
 - **Muscle tone:** limbs keep a little tone for a few seconds after death, and shoulders stiffen near their limits
@@ -36,6 +38,7 @@ Esc menu → Modloader settings → **Euphoria Ragdolls**. Changes apply to the 
 - **Joint realism:** keeps hips, spine and neck within human ranges. 200 = tested default.
 - **Muscle tone after death, Muscle fade time, Shoulder resistance:** how much the limbs resist after death.
 - **Head-shot tensing chance, Clutch wound chance, Flinch strength, Stun duck chance.**
+- **Explosion force:** how hard blasts push the bodies they kill. 1 = default, 0 = bodies just collapse.
 - **Verbose log:** writes every hit and death to `dk2ml.log`. Turn it on when reporting a bug.
 - **Advanced (physics):** damping, friction, rest threshold, body mass and muscle tone for each body part. The defaults
   are the tested values. These are also in `settings.ini`, section `[advanced]`, if you'd rather edit the file.

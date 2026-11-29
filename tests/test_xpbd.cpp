@@ -336,6 +336,22 @@ int main()
         assert(SoftLimitExcess({Body{}, Body{}}, Joint{}) == 0); // no zone, no ellipse: nothing
     }
 
+    { // DESIGN M11 BlastVelocity
+        V3 f1 = BlastVelocity({2, 0, 0}, 60, false, 1);   // frag, close (force 60)
+        assert(std::fabs(f1.x - 1.5) < 1e-9 && std::fabs(f1.y - 0.45) < 1e-9 && f1.z == 0);
+        V3 f2 = BlastVelocity({0, 0, -3}, 15, false, 1);  // frag at 2 m: weaker, pointing away
+        assert(f2.z < 0 && -f2.z < f1.x);
+        V3 r = BlastVelocity({1, 0.5, 1}, 100, true, 1);  // rocket inner band: 4 m/s horizontal
+        assert(std::fabs(std::hypot(r.x, r.z) - 4.0) < 1e-9);
+        V3 c = BlastVelocity({1, 0, 0}, 1000, true, 2);   // cap 4.5
+        assert(std::fabs(c.x - 4.5) < 1e-9);
+        V3 z = BlastVelocity({1, 0, 0}, 100, true, 0);    // slider 0: none
+        assert(z.x == 0 && z.y == 0 && z.z == 0);
+        V3 o = BlastVelocity({0, -1, 0}, 60, false, 1);   // overhead: lift only, finite
+        assert(o.x == 0 && o.z == 0 && std::isfinite(o.y) && o.y > 0);
+        V3 n = BlastVelocity({1, 0, 0}, std::nan(""), true, 1); // NaN force: none
+        assert(n.x == 0 && n.y == 0 && n.z == 0);
+    }
     std::puts("test_xpbd: ok");
     return 0;
 }

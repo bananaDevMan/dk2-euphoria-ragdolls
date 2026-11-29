@@ -93,7 +93,7 @@ int main()
             for (int i = 0; i < N; ++i) {
                 float d = Dist(out[i].Translation(), fr.prev[i].Translation());
                 if (d >= 0.04f) std::fprintf(stderr, "jump %s node %d %.3f m hw %.2f S %.2f B %.2f lean %.1f\n", what, i, d, s.HandWeight(), Length(s.BodyVelocity()), Length(s.BodyOffset()), s.LeanDeg());
-                if (!std::getenv("JUMPS")) assert(d < 0.04f);
+                assert(d < 0.04f);
             }
         for (int i = 0; i < N; ++i) fr.prev[i] = out[i];
         fr.first = false;

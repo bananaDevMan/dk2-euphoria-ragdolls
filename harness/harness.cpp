@@ -11,6 +11,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "ragdoll.h"
@@ -176,12 +177,8 @@ struct Scenario {
     bool armsDown = false;
     float yaw = 0;
     std::vector<ContactPlane> walls;
-    double substepDt = SolverParams{}.substepDt;
     double dt = 1.0 / 60;  // frame dt while stepping (Init always uses 1/60, so the start motion is the same)
     bool jitterDt = false; // dt varies per frame in 10-50 ms (deterministic)
-    bool gravity = true;
-    bool gyroscopic = true;
-    double friction = -1; // < 0: default
     double floorY = 0.0;
     bool zeroNormals = false; // use ZeroNormalWorld instead of the walls
     std::vector<Box> boxes;   // furniture (LOG E)
@@ -202,6 +199,7 @@ struct Scenario {
     double fenceHold = 1.5;
     double maxSimTime = -1; // < 0: default (fix F freeze)
     double settleRamp = -1; // < 0: default (settle ramp check)
+    V3 blast{};             // DESIGN M11: rag.AddVelocity(blast) at the start (BlastVelocity values)
     bool pile = false;      // DESIGN M2c: first run a body (yaw 0) to rest, then drop this one onto its capsules
 };
 
@@ -319,16 +317,12 @@ Result Run(const Scenario& sc, const char* csvDir)
 
     RagdollParams params;
     params.massKg = 80 * sc.scale * sc.scale * sc.scale;
-    params.solver.substepDt = sc.substepDt;
-    if (!sc.gravity) params.solver.gravity = {0, 0, 0};
-    params.solver.gyroscopic = sc.gyroscopic;
     if (sc.hitImpulse >= 0) params.hitImpulse = sc.hitImpulse;
     params.catchFall = sc.catchFall;
     if (sc.maxSimTime > 0) params.maxSimTime = sc.maxSimTime;
     if (sc.settleRamp >= 0) params.settleRamp = sc.settleRamp;
     if (sc.maxBlendSpeed >= 0) params.maxBlendSpeed = sc.maxBlendSpeed;
     if (sc.limitSpeed >= 0) params.solver.maxLimitCorrectionSpeed = sc.limitSpeed;
-    if (sc.friction >= 0) params.solver.staticFriction = params.solver.dynamicFriction = sc.friction;
     ApplyAdvEnv(params);
     PlanesWorld world;
     world.planes = sc.walls;
@@ -342,8 +336,6 @@ Result Run(const Scenario& sc, const char* csvDir)
         if (base.Init(MakeMap(), n, bind.data(), b0.data(), b1.data(), 1.0 / 60, sc.floorY, params)) {
             for (int f = 0; f < 300; ++f) base.Step(1.0 / 60, &world);
             base.AppendWorldCapsules(obs);
-            if (const char* x = std::getenv("PILE_X")) // cost probe (PROBE_PILE_COST): the same neighbour repeated
-                for (int k = 1, n0 = int(obs.size()); k < std::atoi(x); ++k) obs.insert(obs.end(), obs.begin(), obs.begin() + n0);
         }
     }
     if (!rag.Init(MakeMap(), n, bind.data(), pose0.data(), pose1.data(), 1.0 / 60, sc.floorY, params)) {
@@ -362,6 +354,9 @@ Result Run(const Scenario& sc, const char* csvDir)
         std::printf("\n");
     }
     const V3 pelvis0 = rag.Bodies()[Pelvis].x, head0 = rag.Bodies()[Head].x, left0 = rag.LeftDir();
+    if (Len(sc.blast) > 0) {
+        rag.AddVelocity(sc.blast);
+    }
     if (sc.zone != Zone::None) {
         bool leg = sc.zone == Zone::LegL || sc.zone == Zone::LegR;
         V3 push = leg ? left0 * -double(sc.push) : V3{double(sc.push), 0, 0}; // from the left = pushed rightward
@@ -476,20 +471,6 @@ Result Run(const Scenario& sc, const char* csvDir)
             if (r.trunkFloorT < 0 && trunk < 0.01) r.trunkFloorT = t;
         }
         if (rag.ClutchArm() >= 0 && t <= 0.6) r.clutchMin06 = std::fmin(r.clutchMin06, rag.ClutchDist());
-        static const char* probe = std::getenv("PROBE"); // harness diagnostics: PROBE=<scenario name>
-        if (probe && sc.name == probe && int(t / 0.25) != int((t - dt) / 0.25)) {
-            int top = 0;
-            double topKe = -1;
-            for (int b = 0; b < kSegCount; ++b) {
-                const Body& bb = rag.Bodies()[b];
-                double ke = 0.5 * Len(bb.v) * Len(bb.v) / bb.invMass;
-                if (ke > topKe) { topKe = ke; top = b; }
-            }
-            const Body& tb = rag.Bodies()[top];
-            std::printf("  probe t=%.2f KE/kg=%.4f top seg %d |v|=%.3f |w|=%.2f roll=%.2f calm=%d\n", t,
-                        rag.KineticEnergy() / 80, top, Len(tb.v), Len(tb.omega),
-                        Dot(tb.omega, Rotate(tb.q, {0, 1, 0})), rag.Calm());
-        }
         t += dt;
         if (rag.Failed()) {
             r.failed = true;
@@ -790,145 +771,23 @@ int main(int argc, char** argv)
     scenarios.back().pile = true;
     scenarios.back().yaw = 1.57f; // crosswise: stands beside the first body's torso and falls across it (+X)
     scenarios.back().offset = {-0.9f, 0, 0.9f};
+    for (auto [name, v, wall] : {std::tuple{"blast_frag", BlastVelocity({1, 0, 0}, 60, false, 1), false}, // DESIGN M11
+                                 std::tuple{"blast_rocket", BlastVelocity({1, 0, 0}, 100, true, 1), false},
+                                 std::tuple{"blast_rocket_back", BlastVelocity({-1, 0, 0}, 100, true, 1), false},
+                                 std::tuple{"blast_rocket_wall", BlastVelocity({0, 0, 1}, 100, true, 1), true},
+                                 std::tuple{"blast_max_wall", BlastVelocity({0, 0, 1}, 100, true, 2), true}}) {
+        scenarios.push_back({});
+        scenarios.back().name = name;
+        scenarios.back().tiltPerFrame = 0;
+        scenarios.back().blast = v;
+        if (wall) scenarios.back().walls = {{{0, 0, -1}, -0.6}}; // wall at z = 0.6
+    }
 
-    if (std::getenv("PROBE_DOOR") && !check) { // probe only: never replaces --check // LOG F: bodies falling in a doorway (two wall boxes, 0.9 m opening)
-        int fails = 0, noSleep = 0, n = 0;
-        for (int mode = 0; mode < 4; ++mode)
-            for (int yd = 0; yd < 360; yd += 30)
-                for (double ox : {0.0, 0.3}) {
-                    if (const char* one = std::getenv("DOOR_ONE"); one && std::atoi(one) != mode * 1000 + yd) continue;
-                    Scenario sc;
-                    sc.name = "doorway";
-                    sc.armsDown = !std::getenv("DOOR_TPOSE"); // T-pose: hands start inside the walls (limbs-through-geometry probe)
-                    sc.yaw = float(yd * 3.14159265 / 180);
-                    sc.tiltPerFrame = 0.02f;
-                    sc.offset = {float(ox), 0, 0};
-                    sc.boxes = {{{-3, 0, -0.1}, {-0.45, 3, 0.1}}, {{0.45, 0, -0.1}, {3, 3, 0.1}}};
-                    sc.dt = mode == 1 ? 1.0 / 30 : mode == 2 ? 1.0 / 20 : 1.0 / 60;
-                    sc.jitterDt = mode == 3;
-                    Result r = Run(sc, nullptr);
-                    ++n;
-                    fails += r.failed;
-                    noSleep += !r.failed && r.settleTime < 0;
-                    std::printf("door mode %d yaw %3d x %.1f: %s sleep=%.2f spinClamps=%d boxPen=%+.3f planesMax=%zu\n", mode, yd,
-                                ox, r.failed ? ("FAIL " + r.failWhy).c_str() : "ok  ", r.settleTime, r.spinClamps,
-                                r.maxBoxPen, r.maxPlanes);
-                }
-        std::printf("doorway: %d runs, %d blow-ups, %d never slept\n", n, fails, noSleep);
-        return 0;
-    }
-    if (g_verbose) { // probe: from rest, no gravity, no floor contact: nothing may move
-        Scenario still;
-        still.name = "probe_still";
-        still.tiltPerFrame = 0;
-        still.gravity = false;
-        still.floorY = -10;
-        Result r = Run(still, nullptr);
-        Scenario fall = still;
-        fall.name = "probe_freefall";
-        fall.gravity = true;
-        fall.floorY = -1000;
-        Result rf = Run(fall, nullptr);
-        std::printf("probe_freefall (5 s): failed=%d pelvisY=%.3f expected=%.3f\n", rf.failed,
-                    rf.finalState.size() ? rf.finalState[1] : 0, 1.0 - 0.5 * 9.81 * 25);
-        Scenario low;
-        low.name = "probe_floor_minus3cm";
-        low.floorY = -0.03;
-        Result rl = Run(low, nullptr);
-        std::printf("probe_floor_minus3cm: failed=%d settle=%.2f minFloor=%+.4f (relative to y=0)\n", rl.failed,
-                    rl.settleTime, rl.minFloor);
-        Scenario nogyro;
-        nogyro.name = "probe_nogyro";
-        nogyro.gyroscopic = false;
-        Result rg = Run(nogyro, nullptr);
-        std::printf("probe_nogyro: failed=%d settle=%.2f minFloor=%+.4f limit=%.2f\n", rg.failed, rg.settleTime,
-                    rg.minFloor, rg.maxLimitDeg);
-        Scenario slick;
-        slick.name = "probe_frictionless";
-        slick.friction = 0;
-        Result rs = Run(slick, nullptr);
-        std::printf("probe_frictionless: failed=%d settle=%.2f minFloor=%+.4f limit=%.2f\n", rs.failed, rs.settleTime,
-                    rs.minFloor, rs.maxLimitDeg);
-        Scenario back0 = scenarios[3];
-        back0.name = "probe_backward_frictionless";
-        back0.friction = 0;
-        Result rb0 = Run(back0, nullptr);
-        std::printf("probe_backward_frictionless: failed=%d roll=%.0f limit=%.2f\n", rb0.failed, rb0.maxLimbRoll,
-                    rb0.maxLimitDeg);
-        std::printf("probe_still: failed=%d finalState[0..2]=%.5f %.5f %.5f (pelvis x0 = 0, 0.95+, 0)\n", r.failed,
-                    r.finalState.size() ? r.finalState[0] : 0, r.finalState.size() ? r.finalState[1] : 0,
-                    r.finalState.size() ? r.finalState[2] : 0);
-    }
-    if (g_verbose) { // substep sweep: transient limit overshoot, sinking and cost (RESEARCH §9.6)
-        for (int ns : {8, 16, 24, 32}) {
-            double worstLim = 0, worstFloor = 1e9, worstSettle = 0;
-            auto t0 = std::chrono::steady_clock::now();
-            for (Scenario sc : scenarios) {
-                sc.substepDt = (1.0 / 60) / ns;
-                Result r = Run(sc, nullptr);
-                worstLim = std::fmax(worstLim, r.maxLimitDeg);
-                worstFloor = std::fmin(worstFloor, r.minFloor);
-                worstSettle = std::fmax(worstSettle, r.settleTime);
-            }
-            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("sweep substeps=%2d worstLimit=%.2fdeg worstFloor=%+.4fm worstSettle=%.2fs cost=%.3f ms/frame/ragdoll\n",
-                        ns, worstLim, worstFloor, worstSettle, ms / (scenarios.size() * 300.0));
-        }
-    }
     if (std::getenv("PROBE_RIFLE")) {
         RifleStats r = RunRifle(std::getenv("RIFLE_INVISIBLE") != nullptr, true);
         std::printf("rifle probe: %d/%d failed; frames with a sphere >= r/2 inside the rifle %ld; at the end %ld runs\n",
                     r.fails, r.runs, r.insideFrames, r.restInside);
         return 0;
-    }
-    if (std::getenv("PROBE_PILE_COST")) { // DESIGN M2c cost: pile at 60 fps, per ragdoll per frame
-        for (const char* x : {"0", "1", "3", "4"}) {
-            Scenario sc;
-            sc.name = "pile_cost";
-            sc.pile = std::strcmp(x, "0") != 0;
-            sc.yaw = 0.3f;
-            setenv("PILE_X", x, 1);
-            double us = 0;
-            int steps = 0;
-            for (int rep = 0; rep < 5; ++rep) {
-                Result r = Run(sc, nullptr);
-                us += r.activeStepUs;
-                steps += r.activeSteps;
-            }
-            std::printf("pile cost neighbours=%s: %.3f ms per simulating step (%d steps)\n", x, us / steps / 1000, steps / 5);
-        }
-        unsetenv("PILE_X");
-    }
-    if (std::getenv("PROBE_ELBOW")) { // LOG A2a: start pose outside the right elbow hinge
-        for (auto [ax, ang] : std::vector<std::pair<V3, double>>{{{0, 0, 1}, 0.6}, {{0, 0, 1}, 1.2}, {{0, 1, 0}, -0.6}, {{0, 1, 0}, -1.2}, {{0, 1, 0}, 0.6}, {{1, 0, 0}, 1.5}}) {
-            Scenario sc;
-            sc.name = "probe_elbowR";
-            sc.elbowRAxis = ax;
-            sc.elbowRAngle = ang;
-            Result r = Run(sc, nullptr);
-            std::printf("probe_elbowR fail=%s seg %d value %.1f | ", r.failWhy.c_str(), r.failSeg, r.failValue);
-            std::printf("probe_elbowR axis=(%g,%g,%g) angle=%.1f: failed=%d maxRoll=%.0f seg=%d at %.2fs |w|=%.0f limit=%.1f\n", ax.x, ax.y,
-                        ax.z, ang, r.failed, r.maxLimbRoll, r.rollSeg, r.rollT, r.rollOmega, r.maxLimitDeg);
-        }
-    }
-    if (g_verbose) { // M3a: push strength vs fall direction (head displacement) and rest time
-        for (double imp : {0.5, 1.0, 1.5, 2.0}) {
-            double minHead = 1e9, maxRest = 0;
-            for (const Scenario& base : scenarios) {
-                if (base.name.rfind("hit_torso", 0) != 0) continue;
-                for (int mode = 0; mode < 4; ++mode) {
-                    Scenario sc = base;
-                    sc.hitImpulse = imp;
-                    sc.dt = mode == 1 ? 1.0 / 30 : mode == 2 ? 1.0 / 20 : 1.0 / 60;
-                    sc.jitterDt = mode == 3;
-                    Result r = Run(sc, nullptr);
-                    minHead = std::fmin(minHead, r.headDispX * base.push);
-                    maxRest = std::fmax(maxRest, r.restTime);
-                }
-            }
-            std::printf("impulse sweep %.1f m/s: torso min head disp along push %.3f m, max rest %.2f s\n", imp, minHead,
-                        maxRest);
-        }
     }
     bool allOk = true;
     Result first;
@@ -940,13 +799,6 @@ int main(int argc, char** argv)
             sc.jitterDt = mode == 3;
             runs.push_back(sc);
         }
-    if (const char* hd = std::getenv("HARNESS_DT")) { // probe: every scenario at one tiny frame dt (the game runs 1-7 ms)
-        runs = scenarios;
-        for (Scenario& sc : runs) {
-            sc.dt = std::atof(hd);
-            sc.name += "@dt";
-        }
-    }
     for (size_t i = 0; i < runs.size(); ++i) {
         const Scenario& sc = runs[i];
         Result r = Run(sc, csvDir);
@@ -979,6 +831,8 @@ int main(int argc, char** argv)
         if (base == "hit_leg_left" && !sc.jitterDt) hitOk = r.headDispLeft > 0;
         if (base == "hit_leg_right" && !sc.jitterDt) hitOk = r.headDispLeft < 0;
         if (base == "hit_cns") hitOk = r.maxToneAt50ms <= 0.01;
+        if (base == "blast_frag" || base == "blast_rocket") hitOk = r.pelvisDispX > 0.05; // DESIGN M11: away from the blast
+        if (base == "blast_rocket_back") hitOk = r.pelvisDispX < -0.05;
         // DESIGN M8: residual tone keeps torso/leg deaths awake until residualEnd (3 s); head shots get none
         if ((sc.zone == Zone::Torso || sc.zone == Zone::LegL || sc.zone == Zone::LegR) && r.settleTime < 3.0) hitOk = false;
         if (sc.zone == Zone::Cns && r.cnsResidual > 0) hitOk = false; // head shots get no residual (direct, not settle time)
@@ -1007,7 +861,7 @@ int main(int argc, char** argv)
             sc.name != "catch_side_clutch@20fps") // reported only: chaotic miss, user OK 2026-11-26 (LOG M4b) // DESIGN M4a: hand first, ahead
             hitOk = r.handFloorT > 0 && (r.trunkFloorT < 0 || r.handFloorT < r.trunkFloorT) &&
                     r.handAhead >= ((base == "catch_side" || base == "catch_side_clutch") ? 0.05 : 0.15); // user OK
-            // DESIGN M8 exception, PENDING the user's in-game verdict: with the residual tone the trunk is held up longer
+            // DESIGN M8 exception (user OK 2026-11-28): with the residual tone the trunk is held up longer
             // and a sideways catch lands the hand 0.07-0.13 m ahead (was >= 0.15); it must still land hand first
         if (g_verbose || std::getenv("PROBE_CATCH"))
             std::printf("    catch %s: hand %.2fs trunk %.2fs handAhead %+.2fm\n", sc.name.c_str(), r.handFloorT,

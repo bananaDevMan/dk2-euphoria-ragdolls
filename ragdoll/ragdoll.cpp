@@ -863,6 +863,29 @@ void Ragdoll::SetHit(Zone zone, V3 push, double severity, bool clutch)
     }
 }
 
+V3 BlastVelocity(V3 away, double force, bool explosive, double gain)
+{
+    if (!std::isfinite(force) || !std::isfinite(gain)) {
+        return {}; // decoded from the network: no NaN into every body
+    }
+    // cap after the slider: one ceiling for every setting (the harness blast_* scenarios cover up to 4.5 m/s)
+    double v = std::min(std::clamp(force, 0.0, 100.0) * 0.025 * (explosive ? 1.6 : 1.0) * std::max(gain, 0.0), 4.5);
+    V3 h{away.x, 0, away.z};
+    double len = Len(h);
+    V3 dir = len > 1e-3 ? h * (1 / len) : V3{}; // overhead: no horizontal direction, lift only
+    return dir * v + V3{0, 0.3 * v, 0};
+}
+
+void Ragdoll::AddVelocity(V3 v)
+{
+    if (!active_) {
+        return;
+    }
+    for (Body& b : bodies_) {
+        b.v += v;
+    }
+}
+
 bool Ragdoll::CheckBlowUp()
 {
     for (int s = 0; s < kSegCount; ++s) {

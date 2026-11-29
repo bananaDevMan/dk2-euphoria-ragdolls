@@ -956,3 +956,109 @@ const*)` (call at 0x1400B78B4, the only call to it in TakeDamage) -> if already 
   `hurt_back`, `hurt_left`, `hurt_right` exist as literals; HYPOTHESIS that those are the clip names).
 - Hooking `KHM::CAnimationManager::GetAnimation` is possible (public, unchanged decorated name) but it is shared by all
   animation code; filtering by return address would be build-specific. Not recommended.
+
+## Shield hits and blast damage (2026-11-29)
+(re-analyst, game v113, PDB GUID CD947A94 age 3.) Evidence: new v113 cache `re/v113/` (`text.asm` =
+`llvm-objdump -d -M intel` of the v113 exe, `funcs.txt` = v113 publics demangled, `xref.py` copy; the old `re/text.asm`
+is v112). Layouts via `tools/symtest.sh --type <T>`, enums from `re/types_v113.txt`, inline sites from
+`llvm-pdbutil dump --symbols --modi=N` (`re/v113/sym_proj.txt` = Projectile_Server.obj, `sym_eqs.txt` =
+Equipment_Server.obj). Data from `data/equipment/*.xml` (read-only). VAs are v113.
+
+**Enums (VERIFIED, types_v113).** `EquipmentType::eType`: FIREARM 0, ARMOR 1, SHIELD 2, GRENADE 3, EXPLOSIVE_CHARGE 5,
+SUICIDE_BOMB 12, HELMET 17. `eEquipmentState`: EQUIPMENT_STATE_EQUIPPED 3. `eDamageType`: BULLET 0, GRENADE 1,
+EXPLOSIVE 2, MELEE 3, DESTROY 4, DELETE 5.
+
+### Q1 flag_shieldHit (Damage @99)
+- **Setter (VERIFIED, SERVER-SIDE).** Only `Human_Server::TakeDamage` @0x1402c2310 writes it (`mov [r15+0x63], al`
+  @0x1402c2569). Sequence: `GetEquipmentByType(SHIELD)` @0x1402c24da; only when found **and** `Equipment::m_state` @44
+  == EQUIPPED (3) it calls `Armor::TakeDamage` @0x1402e8a80 on the Shield (Shield is Armor with no extra fields,
+  104 bytes) and stores the bool result in flag_shieldHit. Any damage type except DELETE goes through this: bullets,
+  melee, GRENADE and EXPLOSIVE too. For GRENADE/EXPLOSIVE with ap 0, ap is forced to 15 first (@0x1402c2509).
+- **What true means (VERIFIED, Armor::TakeDamage).** The incoming direction (-fromDir, XZ) lies inside one of the
+  shield's `protectionArcs` @64 (3 x {degrees, coveragePercent, piercingProtectionLevel}) relative to the human's aim
+  direction (`Human_Server::m_aimDirection` @564, arg = this+0x240), the coverage roll passed, and
+  `ap <= piercingProtectionLevel`. Then out-damage = 0 and out-critChance = 0 (for non-HELMET items) and it returns
+  true. If ap is higher: returns false, sets the "penetrated" out-bool and the server plays VOX_TRPR_SHIELD_PEN
+  (@0x1402c2571); the bullet hits flesh. Missed arc / failed coverage: false.
+  So true = **stopped by an equipped (held) shield, no flesh damage**. It is not "touched the shield".
+- **Damage is 0 (VERIFIED).** The local damage from Armor::TakeDamage goes into Damage.damage @0
+  (`movss [r15], xmm12` @0x1402c2a7c) before the network event. Crit is rolled with critChance 0 (@0x1402c2977), so
+  flag_critHit is false. Shield-stopped hits also skip the friend-suppression block (@0x1402c26ac).
+- **flag_armorHit can also be true (VERIFIED code path).** The body-armor call (`GetEquipmentByType(ARMOR)`,
+  @0x1402c25be..0x1402c2626, only for type BULLET and !ignoreArmor) still runs after a shield stop, with damage 0, and
+  writes flag_armorHit @97 from its own arc and coverage roll. The flags are not exclusive. Check shieldHit first.
+- **Carried to the client (VERIFIED).** The server writes all four flags as 1 bit each after force, stun and burn
+  (`WriteBits` @0x1402c2c4f..0x1402c2ca1) through `Entity_Common::Net_AddUnreliableEvent` @0x1402c2a8a.
+  `Damage::Net_SerializeStateRead` has no symbol in v113 (inlined). Its body is inside
+  `Entity_Client::Net_ReceiveEvent`: four `ReadBits`+`sete` into rbp-0x50..-0x4d @0x1400a7a19..0x1400a7a79, copied to
+  Damage+0x60..0x63 (`movsd [rbp+0x40]`, Damage at rbp-0x20) and passed to virtual TakeDamage `call [rax+0x50]`
+  @0x1400a7ab8. So our TakeDamagePre sees flag_shieldHit. It works in single player too: the M1 runtime test (§12)
+  logged hits through this same hook. RISK: the event is *unreliable*, so in multiplayer it can be dropped.
+- **Client reaction (VERIFIED, Human_Client::TakeDamage @0x1400b7490).**
+  - The hurt voice and **AddHurtAnimation (inlined) only run when damage > 0** (`comiss xmm8,xmm11; jbe` @0x1400b7649,
+    xmm8 = Damage.damage, xmm11 = 0). Blood particles are gated on damage > 0 too (@0x1400b82cd). A shield stop
+    therefore plays **no hurt animation and no blood**.
+  - When flag_shieldHit @0x1400b7e85 is set, the block @0x1400b7eae..0x1400b82b7 runs. It takes the
+    shield's Equipment_Client through `GetEquipmentInventorySlot(SHIELD)`, spawns that template's particles
+    (`GameRenderer::SpawnParticles`), spawns its debris runtime entities (`GameClient::CreateRuntimeEntity`), creates
+    a RenderFX sprite, and plays sound "metal_hit" (string @0x1407658a0). All of it happens at hitPos pulled back
+    along fromDir. There is no shield-specific animation.
+  - flag_armorBroke @98 sets a member at this+0x7f8 (@0x1400b7e7e). Not traced further.
+- **Holding a shield, client (VERIFIED layout, HYPOTHESIS that the state mirrors the server).**
+  `Human_Client::GetEquipmentInventorySlot(EquipmentType::eType) const` @0x1400bbd40 (public,
+  `?GetEquipmentInventorySlot@Human_Client@@QEBA?AW4eType@Inventory@@W4eType@EquipmentType@@@Z`) returns the slot of
+  an item of that type with quantity != 0, or 0 if there is none. Then read `Human_Client::m_inventory` @1072
+  (`Equipment_Client[27]`, 88 bytes each: pItem @0 Equipment_Template*, state @8, quantity @12) and test
+  `state == 3` (EQUIPPED). Server side: `Human_Server::GetEquipmentByType(SHIELD)` + `Equipment::m_state` @44 == 3.
+
+### Q2 Explosive deaths
+All blast Damage is built server-side (SERVER-SIDE, read-only for us). Every builder calls virtual `TakeDamage`
+(+0x50), which is then the same Human_Server::TakeDamage -> network event -> Human_Client::TakeDamage path as above.
+Falloff below: "d" = 3D distance from the blast origin to the target's m_origin @108, unless stated otherwise.
+
+| Source | Builder (VA) | fromPos @40 | fromDir @52 | type @4 / damage @0 | force @76 |
+|---|---|---|---|---|---|
+| Thrown grenades, 40mm/M203, RPG/rockets, **suicide vest** | `ProjectileDetonationHit` @0x1402e4410 (only caller `Projectile_Server::Detonate` @0x1402dc440) | blast origin (5th arg), copied @0x1402e46dc | normalized(target - origin) | from the first `sEffectRange` band with radiusMeters > horizontal distance: `sDamageEffect.type` / `.damage` (band+0x18 / +0x14, @0x1402e4ab1/0x1402e4abb). No damage effect = BULLET, 0 | `physicsDetonationForce / max(1, d^2)` (@0x1402e451c, stored @0x1402e470b) |
+| Breaching / slap / demo charges | `ExplosiveCharge_Server::Detonate` @0x1402b6710 | charge m_origin (x, y, z) (@0x1402b6c1d..0x1402b6c2a) | charge m_forward flattened to XZ and normalized (not radial; HYPOTHESIS on the sign) | inside the area1 ellipse: param `damageType` / `area1Damage`; outside: GRENADE (1) / `area2Damage` (@0x1402b6e0f..0x1402b6e45) | `min(F, F / max(1, d_xz)^2)`, F = param `physicsDetonationForce` (@0x1402b6e9a..0x1402b6eb7) |
+| Rocket backblast | `Projectile_Server::DoBackblast`, inlined in `Projectile_Server::Init` @0x1402daea0 (S_INLINESITE inlinee 0xA6C5 at +0x28F) | projectile spawn position (launcher) | normalized(target - spawn) | **BULLET, damage 0** (zeroed @0x1402db3b2) | constant **20.0** (@0x1402db3c5) |
+| Map DamageArea entities | unnamed static helper @0x1402afc40, called from `DamageArea_Server::Trigger` @0x1402b029b/0x1402b035e (not from Update) | area origin | radial | `sData.damageType` / `damage` | `sData.pushForce / max(1, d^2)` (written @0x1402aff81) |
+
+- **pWeapon @24 (VERIFIED for projectiles and charges).** Projectiles: `Projectile_Server::m_pEquipment` @320
+  (passed @0x1402dc640). Charges: `ExplosiveCharge_Server::m_pEquipment` @320 (EqpExplosiveCharge_Template, type 5).
+  Grenades come through `Grenade::Update` -> `GameServer::CreateProjectile`. Launchers come through `Firearm::Fire`
+  -> inlined `FireProjectile` -> inlined `CreateProjectile` (inline sites in Equipment_Server.obj). The vest goes
+  through `SuicideBomb::Update` -> inlined CreateProjectile + `Projectile_Server::Detonate`.
+  HYPOTHESIS: for launchers pWeapon is the launcher's EqpFirearm_Template, and for vests the "Suicide Bomb"
+  EqpGrenade_Template (type 12).
+- **Data (VERIFIED, xml; weapon names are a heuristic match).** physicsDetonationForce: frag 60, flashbang 30,
+  stinger 40, smoke and molotov 5, M203/40mm 100 (one NWS 110), RPG/RPG-26 100, Suicide Bomb 100. Charges: slap 25,
+  NWS door 80, demo 150, breaching 200. Damage types: frag, flash and 40mm are GRENADE (1) in every band. RPGs and the
+  vest are EXPLOSIVE (2) in the inner band (999 / 700 dmg) and GRENADE in the outer bands. Charges are EXPLOSIVE in
+  area1 and GRENADE in area2. **So type == EXPLOSIVE means a rocket, vest or charge at close range. A frag grenade is
+  never EXPLOSIVE.**
+- **Per-explosion strength readable on the client (VERIFIED).**
+  - Damage.force @76 carries the falloff force above. It is sent with
+    `WriteFloatCompressed(force, 0, 100, 0.5)` (@0x1402c2c15) and **clamped to [0, 100]**, quantized in 0.5 steps
+    (`BitPacker::WriteFloatCompressed` @0x140234f30 clamps; the client read @0x1400a79ae.. is ReadBits/200*100).
+    So a breaching charge at d < 1.41 m and a rocket at d <= 1 m both arrive as 100.
+  - Damage.radius @92 is 0 in ProjectileDetonationHit and is not sent. The band radius is not in the Damage.
+  - Unclamped source values: for projectiles, `ProjectileParams::physicsDetonationForce` @564 (632-byte struct). Get the
+    struct through pWeapon: `EqpGrenade_Template::projectileParams` @264 (inline, so the force is at template+828), or
+    `EqpFirearm_Template::pProjectileParams` @408 (pointer). Band radii: `effectRanges` @328 (4 x 56,
+    radiusMeters @0), `numEffectRanges` @552. Charges keep their values in the template's ModifiableParamsList (base @0)
+    under hashed names; not traced.
+- **Physics force the game applies (VERIFIED, SERVER-SIDE).** ProjectileDetonationHit, the DamageArea helper and
+  DoBackblast each call `PxRigidBodyExt::addForceAtPos(actor, force, pos, PxForceMode::eFORCE (r9d = 0), wake = true)`.
+  This happens only when the target's collision actor has type 5 (dynamic rigid body); humans never get it.
+  - ProjectileDetonationHit @0x1402e46c0: force vector = normalized(applyPoint - origin) * F / max(1, d^2). applyPoint
+    is the target origin plus a random sideways offset (about ±0.5 m, perpendicular to dir in XZ).
+  - DamageArea @0x1402aff64: `pushForce / max(1, d^2)` in the same form. Map data uses pushForce 10-50.
+  - Backblast @0x1402db5b4: 20 x dir.
+  - Damage.force equals the magnitude given to props (before the 100 clamp), so pushing a body by Damage.force times
+    a fixed gain matches the game's prop push one-to-one. eFORCE is applied for one step, so the impulse is about
+    force x step-dt (HYPOTHESIS, PhysX step length not traced).
+- **Knockback** (DamageArea only): `Human_Server::CmdKnockback(dir * 1.5, (int)(knockbackDistance * 500))`
+  @0x1402afd98, only for Human_Server targets and only when knockbackDistance > 0.
+- **Risks.** Every VA here is for v113. Damage::Net_Serialize*, DoBackblast, FireProjectile and CreateProjectile (at
+  the launcher and vest sites) are inlined, so don't hook them. Read the fields by name (offsets may move between
+  builds). The 0..100 force clamp and the BULLET/0 backblast mean you can't tell "no force info" apart from "far away".

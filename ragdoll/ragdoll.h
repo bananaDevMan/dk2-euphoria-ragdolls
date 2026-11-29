@@ -32,6 +32,10 @@ struct ZoneWeights {
 // u in [0,1): one uniform random number. push: unit horizontal shooter → target. left: the body's left (LeftDir()).
 // A leg hit takes the leg on the shooter's side.
 Zone PickZone(double u, const ZoneWeights& w, V3 push, V3 left);
+// DESIGN M11 blast: the added whole-body velocity (m/s) for an explosive death. away: body origin - blast origin
+// (any length; only its horizontal part is used, overhead = lift only). force: Damage.force (0..100, the game's
+// F/max(1,d²)). explosive: DAMAGE_EXPLOSIVE (inner band of rockets/vests/charges). gain: the menu slider (0 = none).
+V3 BlastVelocity(V3 away, double force, bool explosive, double gain);
 // Tone of a group t seconds after the ragdoll started, for a death zone (DESIGN M3a schedules). 0 = passive.
 double ToneAt(Zone zone, Group g, double t);
 
@@ -97,6 +101,7 @@ class Ragdoll {
     // Death reaction (M3a): call once right after Init. push = unit horizontal shooter → target, severity 0..1.
     // clutch: one hand goes to the wound (DESIGN M4b; torso/leg zones only, the caller rolls the chance)
     void SetHit(Zone zone, V3 push, double severity, bool clutch = false);
+    void AddVelocity(V3 v); // every body (DESIGN M11 blast); call right after Init/SetHit
     int ClutchArm() const { return clutchArm_; } // UpperArmL/R, or -1 for no clutch
     // DESIGN M9 head-shot tensing ("fencing response"): on a Cns death, arm extendArm (UpperArmL/R) extends forward and
     // the other flexes, at tone 1 for hold s, then the arm tone goes to 0 over kFenceRelease. Call after SetHit; ignored
@@ -113,7 +118,6 @@ class Ragdoll {
     double Tone(Group g) const; // M3a schedule, with CATCHFALL overriding the arms (DESIGN M4a)
     double ResidualTone(Group g) const; // DESIGN M8 slow fade (0 on head shots and groups the schedule leaves limp)
     double DriveTone(Group g) const { return std::max(Tone(g), ResidualTone(g)); } // what the drives use
-    int CatchState() const { return catch_; } // 0 off, 1 reaching, 2 brace, 3 releasing, 4 done after a reach
     bool Reached() const { return reachOk_; }  // the arms reached in this fall
     Zone HitZone() const { return zone_; }
 

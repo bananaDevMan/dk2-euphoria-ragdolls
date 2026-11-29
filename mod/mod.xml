@@ -1,9 +1,9 @@
 <Mod
 	title="Euphoria Ragdolls"
-	description="Physics-driven, Euphoria-style deaths and hit reactions. Bodies fall with weight and momentum, catch their fall, clutch wounds, collapse limp on head shots, stagger under fire, stumble when flashed, and land on dropped weapons and debris. Cosmetic and client-side only: hits, AI and gameplay are unchanged. Every behaviour can be switched off or tuned in the Modloader settings. Requires the Door Kickers 2 Modloader (dk2ml)."
+	description="Physics-driven, Euphoria-style deaths and hit reactions. Bodies fall with weight and momentum, catch their fall, clutch wounds, collapse limp on head shots, stagger under fire, stumble when flashed, get thrown by explosions, and land on dropped weapons and debris. Cosmetic and client-side only: hits, AI and gameplay are unchanged. Every behaviour can be switched off or tuned in the Modloader settings. Requires the Door Kickers 2 Modloader (dk2ml)."
 	author="bananaDevMan"
 	tags="Other"
-	changeNotes="v1.1: limbs keep a little muscle tone as they fall and shoulders stiffen near their limits; head shots can tense the arms for a moment (the &quot;fencing response&quot;); no more snap when a staggering enemy dies; no more bodies floating at bed or desk height; hands no longer clip into heads. Works with game version 113."
+	changeNotes="v1.2: shield troopers no longer stagger on bullets their shield stopped, so the shield stays up; explosion kills are pushed away from the blast (a short shove for frags, harder for rockets, suicide vests and breaching charges), with a new &quot;Explosion force&quot; slider (0 = just collapse); smaller DLL and internal cleanup. Works with game version 113."
 	languageMod=""
 	gameVersion="113"
 />

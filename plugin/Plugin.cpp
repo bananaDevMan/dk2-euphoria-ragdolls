@@ -14,6 +14,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "dk2ml.hpp"
@@ -23,7 +24,7 @@
 #include "rdmath.h"
 #include "skeleton.h"
 
-DK2ML_PLUGIN_MANIFEST(1, "Euphoria Ragdolls", "1.0.1", "bananaDevMan", "", 112);
+DK2ML_PLUGIN_MANIFEST(1, "Euphoria Ragdolls", "1.1.0", "bananaDevMan", "", 113);
 
 namespace {
 
@@ -37,9 +38,9 @@ const DK2ML_API* g_api = nullptr;
 dk2ml::Fn<void(void* human, int dt)> HumanUpdate{"Human_Client::Update"};
 dk2ml::Fn<void(void* animMgr, int node)> UpdateTransforms{"KHM::CAnimationManager::UpdateTransforms"};
 dk2ml::Fn<void(void* human, const void* damage)> TakeDamage{"Human_Client::TakeDamage"};
-dk2ml::Fn<void(void* human)> Die{"Human_Client::Die"};
+// v113: Die and AddHurtAnimation are inlined (FINDINGS "v113"); Die runs inside Net_SerializeStateRead.
+dk2ml::Fn<void(void* human, const void* packer)> NetStateRead{"Human_Client::Net_SerializeStateRead"};
 // M3b: the flinch lasts as long as the game's hurt clip (FINDINGS "M3b: hit recovery time"). Optional: missing → fallback.
-dk2ml::Fn<void*(void* human, const char* anim)> AddHurtAnimation{"Human_Client::AddHurtAnimation", dk2ml::Optional};
 dk2ml::Fn<bool(const void* cw, const void* params, void* result)> RaycastClosestHit{"CollisionWorld::RaycastClosestHit"};
 
 dk2ml::Global<void*> g_pGameClient{"g_pGameClient"};
@@ -166,6 +167,10 @@ bool g_stumble = true;         // DESIGN M6/M7: grenade stuns daze (stagger and 
 bool g_stagger = true;         // DESIGN M7: hits push living humans back; fast fire stacks (user: GTA IV)
 float g_duckChance = 0.35f;    // M6: share of standing stuns that duck instead of stepping
 float g_softLimitK = 200.0f; // soft anatomical joint limits, N·m/rad; 0 = off (DESIGN M3a-B; user: looked good at 200)
+float g_residualTone = 0.05f; // DESIGN M8: muscle tone left after the death reaction, fading out by g_residualEnd
+float g_residualEnd = 3.0f;   // M8: s after death when that tone is gone
+float g_shoulderK = 50.0f;    // M8: shoulder end-range resistance, N·m/rad; 0 = off
+float g_fenceChance = 0.5f;   // DESIGN M9: share of head-shot deaths that tense the arms ("fencing response") first
 std::wstring g_settingsFile;
 
 float IniFloat(const wchar_t* key, float def, float lo, float hi)
@@ -194,7 +199,8 @@ void SaveSettings(const DK2ML_Option*, void*)
     WritePrivateProfileStringW(L"settings", L"stagger", g_stagger ? L"1" : L"0", g_settingsFile.c_str());
     const std::pair<const wchar_t*, float> floats[] = {
         {L"hitImpulse", g_hitImpulse}, {L"zoneCns", g_wCns}, {L"zoneTorso", g_wTorso}, {L"zoneLegs", g_wLegs},
-        {L"softLimitK", g_softLimitK}, {L"clutchChance", g_clutchChance}, {L"flinchStrength", g_flinchStrength}, {L"duckChance", g_duckChance}};
+        {L"softLimitK", g_softLimitK}, {L"clutchChance", g_clutchChance}, {L"flinchStrength", g_flinchStrength}, {L"duckChance", g_duckChance},
+        {L"residualTone", g_residualTone}, {L"residualEnd", g_residualEnd}, {L"shoulderK", g_shoulderK}, {L"fenceChance", g_fenceChance}};
     for (const auto& f : floats) {
         WritePrivateProfileStringW(L"settings", f.first, std::to_wstring(f.second).c_str(), g_settingsFile.c_str());
     }
@@ -275,6 +281,9 @@ rd::RagdollParams MakeParams(float scale)
     p.massKg = g_adv.mass * std::pow(double(scale), 3.0);
     p.hitImpulse = g_hitImpulse;
     p.softLimitK = g_softLimitK;
+    p.residualTone = g_residualTone; // DESIGN M8
+    p.residualEnd = g_residualEnd;
+    p.softZoneK = g_shoulderK;
     p.catchFall = g_catchFall;
     p.solver.linearDamping = g_adv.linDamp;
     p.solver.angularDamping = g_adv.angDamp;
@@ -305,6 +314,10 @@ void LoadSettings()
     g_wLegs = IniFloat(L"zoneLegs", g_wLegs, 0, 1);
     g_softLimitK = IniFloat(L"softLimitK", g_softLimitK, 0, 1000);
     g_clutchChance = IniFloat(L"clutchChance", g_clutchChance, 0, 1);
+    g_residualTone = IniFloat(L"residualTone", g_residualTone, 0, 0.3f);
+    g_residualEnd = IniFloat(L"residualEnd", g_residualEnd, 1, 5);
+    g_shoulderK = IniFloat(L"shoulderK", g_shoulderK, 0, 200);
+    g_fenceChance = IniFloat(L"fenceChance", g_fenceChance, 0, 1);
     g_flinch = GetPrivateProfileIntW(L"settings", L"flinch", g_flinch, g_settingsFile.c_str()) != 0;
     g_flinchStrength = IniFloat(L"flinchStrength", g_flinchStrength, 0, 2);
     g_stumble = GetPrivateProfileIntW(L"settings", L"stumble", g_stumble, g_settingsFile.c_str()) != 0;
@@ -357,6 +370,7 @@ void AddOptions()
         float* v;
         float max;
         const char* fmt;
+        float lo = 0;
     };
     const F floats[] = {
         {"Hit push", "Speed a killing bullet adds to the hit body part, per 10 of the weapon's force. At 1.0: 416 0.1, pistol 0.2, "
@@ -368,6 +382,14 @@ void AddOptions()
         {"Zone weight: legs", "Non-crit deaths: share that buckle on the leg facing the shooter", &g_wLegs, 1, "%.2f"},
         {"Joint realism (soft limits)", "Pulls hips, spine and neck back toward human ranges. 0 = off; 200 = default (tested)",
          &g_softLimitK, 1000, "%.0f"},
+        {"Muscle tone after death", "Share of muscle tone kept after the death reaction, fading out over the time below. "
+         "More = limbs resist more, less floppy. 0 = off (v1.0 feel); 0.05 = default", &g_residualTone, 0.3f, "%.2f"},
+        {"Muscle fade time", "Seconds after death when the remaining tone is gone. 3 = default", &g_residualEnd, 5,
+         "%.1f s", 1},
+        {"Shoulder resistance", "Shoulders stiffen in the last 10° before their limit instead of stopping dead. 0 = off; "
+         "50 = default", &g_shoulderK, 200, "%.0f"},
+        {"Head-shot tensing chance", "Share of head-shot deaths where the arms go rigid for 1-3 s (one out, one bent) "
+         "and then relax over 2 s. Seen after head impacts; artistic licence for gunshots. 0 = off", &g_fenceChance, 1, "%.2f"},
         {"Clutch wound chance", "Share of torso/leg deaths where one hand goes to the wound. 0 = off", &g_clutchChance, 1,
          "%.2f"},
         {"Flinch strength", "How hard living humans jolt and stagger on a hit. 1 = default; the jolt is capped at 35° of spine bend. Stun reactions are not scaled", &g_flinchStrength,
@@ -375,7 +397,7 @@ void AddOptions()
         {"Stun duck chance", "Share of stunned humans that duck instead of stumbling", &g_duckChance, 1, "%.2f"},
     };
     for (const F& f : floats) {
-        DK2ML_Option o = {sizeof(DK2ML_Option), DK2ML_OPTION_FLOAT, f.name, f.tip, f.v, 0, f.max, f.fmt};
+        DK2ML_Option o = {sizeof(DK2ML_Option), DK2ML_OPTION_FLOAT, f.name, f.tip, f.v, f.lo, f.max, f.fmt};
         o.onChange = SaveSettings;
         g_api->AddOption(&o);
     }
@@ -462,8 +484,27 @@ const char* PrimaryAnimName(const void* h)
     if (LA_elements(list) < 1 || !LA_list(list) || !LA_list(list)[0]) {
         return "";
     }
-    const char* s = HS_str(static_cast<const char*>(LA_list(list)[0]) + RA_name.Offset());
-    return s ? s : "";
+    return static_cast<const char*>(LA_list(list)[0]) + RA_name.Offset() + SS_str.Offset(); // v113: inline chars
+}
+
+// Facing in degrees: of the entity (m_forward), and of the body relative to it (the L→R clavicle line in entity space,
+// turned to forward). Displayed facing = entity + relative. Diagnostics for the snap at death (LOG 2026-11-28);
+// 999 = no skeleton or bone.
+float EntityYaw(const void* h)
+{
+    Vec3 f = E_forward(h);
+    return float(std::atan2(f.x, f.z) * 57.29578);
+}
+
+float BodyRelYaw(const void* h)
+{
+    void* sk = SkeletonOf(h);
+    int l = sk ? FindNode(sk, "Bip001 L Clavicle") : -1, rr = sk ? FindNode(sk, "Bip001 R Clavicle") : -1;
+    if (l < 0 || rr < 0) {
+        return 999;
+    }
+    Vec3 left = N_global(NodeAt(sk, l)).Translation() - N_global(NodeAt(sk, rr)).Translation(); // entity space
+    return float(std::atan2(-left.z, left.x) * 57.29578); // forward = left turned -90° about up (+X left, +Z fwd)
 }
 
 // PhysX pre-filter for our rays: SKIP (0) humans, BLOCK (2) solid or movement-blocking shapes, and BLOCK WORLD-only
@@ -679,6 +720,11 @@ struct Tracked {
     bool sleepLogged = false;
     Vec3 origin0{};
     double sumUs = 0, maxUs = 0;
+    // The entity transform at Die: the game turns the corpse entity in the next 1-2 frames (often 90-225°), so the
+    // pose is captured with this one to start from the last displayed pose (user's snap at death, LOG 2026-11-28)
+    Mat34 trDie{};
+    float entYawPre = 0, entYawDie = 0, relYawDie = 0; // LOG 2026-11-28 snap at death: entity yaw before/after Die,
+                                                       // body-vs-entity yaw of the last displayed bones (deg)
     int maxUsDtMs = 0, maxUsRays = 0, maxUsStep = 0; // the slowest step: its frame dt, rays, index (performance)
     int steps = 0;
     long rays = 0; // rays cast by this ragdoll's steps (cost, DESIGN fix F)
@@ -751,9 +797,10 @@ bool BuildMap(void* sk, rd::BoneMap* map, const char** missing)
     return true;
 }
 
-void WorldPose(const void* h, void* sk, int n, Mat34* out)
+// tr: the entity transform to use (default: the current one)
+void WorldPose(const void* h, void* sk, int n, Mat34* out, const Mat34* trUse = nullptr)
 {
-    Mat34 tr = EntityTr(h);
+    Mat34 tr = trUse ? *trUse : EntityTr(h);
     for (int i = 0; i < n; ++i) {
         out[i] = rd::Mul(tr, N_global(NodeAt(sk, i)));
     }
@@ -861,6 +908,23 @@ void WritePose(Tracked& t, void* sk)
     }
     const Mat34 root = N_global(reinterpret_cast<const char*>(dummyRoot.Address()));
     rd::RecomputeGlobals(t.parent, t.n, local, driven, root, global);
+    WriteGlobals(sk, t.n, global);
+}
+
+// Capture frames (before the ragdoll writes): show the animated pose on the entity transform at Die, not on the turned
+// corpse entity, so the body doesn't flicker to the new facing for 1-2 frames (user saw it; capture0 log: the entity
+// had turned 22-158° by then, LOG snap). Same bones, re-expressed: inverse(tr now) · trDie · global.
+void HoldDiePose(const Tracked& t, void* sk)
+{
+    static Mat34 global[kMaxNodes];
+    bool ok = false;
+    Mat34 m = rd::Mul(rd::Inverse(EntityTr(t.human), &ok), t.trDie);
+    if (!ok) {
+        return;
+    }
+    for (int i = 0; i < t.n; ++i) {
+        global[i] = rd::Mul(m, N_global(NodeAt(sk, i)));
+    }
     WriteGlobals(sk, t.n, global);
 }
 
@@ -1047,19 +1111,27 @@ void QueueFlinch(void* h, const void* d, bool explosive)
     ++g_flinchStats.started;
 }
 
-int AddHurtPre(DK2ML_Regs* regs, void*)
-{
-    regs->scratch[0] = reinterpret_cast<uint64_t>(dk2ml::Arg<void*>(regs, 0));
-    return DK2ML_CALL_ORIGINAL;
-}
-
-// The hurt clip that just started: remaining length = (clipEndTime - clipTime) / fSpeed (FINDINGS; units UNVERIFIED,
+// The hurt clip that TakeDamage just started (the inlined AddHurtAnimation appends it to m_lRunningAnimations, or
+// leaves an unfinished one running): remaining length = (clipEndTime - clipTime) / fSpeed (FINDINGS; units UNVERIFIED,
 // so seconds and milliseconds are both accepted by range and anything else keeps the fallback).
-void AddHurtPost(DK2ML_Regs* regs, void*)
+// Running hurt clips are "<set>_character_hurt_<dir>" (animation_sets.xml); name is a 48-char inline buffer.
+bool IsHurtClip(const char* name) { return std::string_view(name, strnlen(name, 48)).find("_hurt_") != std::string_view::npos; }
+
+void TakeDamagePost(DK2ML_Regs* regs, void*)
 {
     const void* h = reinterpret_cast<const void*>(regs->scratch[0]);
-    const char* ra = reinterpret_cast<const char*>(regs->rax);
     Flincher* fl = h ? FindFlincher(h) : nullptr;
+    const char* ra = nullptr;
+    if (fl && fl->pending) {
+        void* am = EC_animMgr(h);
+        const char* list = am ? static_cast<const char*>(am) + AM_running.Offset() : nullptr;
+        for (int i = list && LA_list(list) ? LA_elements(list) - 1 : -1; i >= 0 && !ra; --i) {
+            const char* a = static_cast<const char*>(LA_list(list)[i]);
+            if (a && IsHurtClip(a + RA_name.Offset() + SS_str.Offset()) /* e.g. rifle_character_hurt_forward */) {
+                ra = a;
+            }
+        }
+    }
     if (!fl || !fl->pending || !ra || !RA_clipTime.Resolved() || !RA_clipEnd.Resolved() || !RA_speed.Resolved()) {
         return;
     }
@@ -1233,7 +1305,7 @@ void StartRagdoll(Tracked& t, void* sk)
     for (int i = 0; i < t.n; ++i) {
         bind[i] = rd::Inverse(invBind[i]);
     }
-    WorldPose(t.human, sk, t.n, pose1);
+    WorldPose(t.human, sk, t.n, pose1, &t.trDie);
     double dt1 = (GameTimeMs() - t.time0) / 1000.0;
     rd::RagdollParams params = MakeParams(E_scale(t.human));
     if (!t.rag.Init(t.map, t.n, bind, t.pose0.data(), pose1, dt1, t.floorY, params)) {
@@ -1264,6 +1336,13 @@ void StartRagdoll(Tracked& t, void* sk)
                              : rd::PickZone(std::uniform_real_distribution<double>(0, 1)(rng), w, push, t.rag.LeftDir());
             bool clutch = g_clutchChance > 0 && std::uniform_real_distribution<double>(0, 1)(rng) < g_clutchChance; // M4b
             t.rag.SetHit(zone, push, severity, clutch);
+            if (zone == rd::Zone::Cns && g_fenceChance > 0 && std::uniform_real_distribution<double>(0, 1)(rng) < g_fenceChance) {
+                // DESIGN M9: random arm (no side preference in the literature, RESEARCH §10), hold 1-3 s
+                int arm = std::uniform_int_distribution<int>(0, 1)(rng) ? rd::UpperArmL : rd::UpperArmR;
+                double hold = std::uniform_real_distribution<double>(1.0, 3.0)(rng);
+                t.rag.SetFence(arm, hold);
+                VLog("fence h=%p arm=%s hold=%.2fs", t.human, arm == rd::UpperArmL ? "L" : "R", hold);
+            }
         }
     }
     t.origin0 = E_origin(t.human);
@@ -1272,10 +1351,11 @@ void StartRagdoll(Tracked& t, void* sk)
     bw.self = t.human;
     int behindSeg = -1, behind = t.rag.StartBehind(&bw, &behindSeg); // LOG F: limb starting inside/through geometry
     VLog("ragdoll start h=%p anim=%s nodes=%d floorY=%.3f dt1=%.3fs active=%d tracked=%zu zone=%s "
-               "push=(%.2f,%.2f) sev=%.2f blend=%.1fm/s rest=%d crit=%d dmg=%d startBehind=%d(seg %d)",
+               "push=(%.2f,%.2f) sev=%.2f blend=%.1fm/s rest=%d crit=%d dmg=%d startBehind=%d(seg %d) "
+               "yaw entity pre/die/start %.0f/%.0f/%.0f bodyRel die/start %.0f/%.0f",
                t.human, PrimaryAnimName(t.human), t.n, t.floorY, dt1, ActiveCount(), g_tracked.size(),
                kZone[int(zone)], push.x, push.z, severity, t.rag.BlendSpeed(), t.rag.StartedAtRest(), crit, hitDmg, behind,
-               behindSeg);
+               behindSeg, t.entYawPre, t.entYawDie, EntityYaw(t.human), t.relYawDie, BodyRelYaw(t.human));
 }
 
 // One log line with the contact planes (normal|d|mask) of a ragdoll, for blow-up forensics (LOG F)
@@ -1327,12 +1407,16 @@ void UpdateTransformsPost(DK2ML_Regs* regs, void*)
     switch (t->state) {
     case Tracked::Capture0:
         t->pose0.resize(t->n);
-        WorldPose(t->human, sk, t->n, t->pose0.data());
+        WorldPose(t->human, sk, t->n, t->pose0.data(), &t->trDie);
+        // review: if the entity has already turned here, the game shows the turned body for 1-2 frames (a flicker)
+        VLog("capture0 h=%p entity yaw die %.0f now %.0f", t->human, t->entYawDie, EntityYaw(t->human));
         t->time0 = GameTimeMs();
         t->state = Tracked::Capture1;
+        HoldDiePose(*t, sk);
         return;
     case Tracked::Capture1:
         if (GameTimeMs() <= t->time0) {
+            HoldDiePose(*t, sk);
             return; // paused: wait for a frame with game time passing (no dt = 0 velocity, DESIGN §3)
         }
         StartRagdoll(*t, sk);
@@ -1443,6 +1527,19 @@ void UpdateTransformsPost(DK2ML_Regs* regs, void*)
                    t->rag.ClutchDist(), pelvis.x.y - t->floorY, upCount, upPlane, t->rag.DroppedPlanes(),
                    t->steps ? double(t->rays) / t->steps : 0.0, t->rag.TimedOut(), t->maxUsStep, t->maxUsDtMs,
                    t->maxUsRays);
+        if (t->rag.TimedOut()) { // LOG furniture: what still moved at the 8 s freeze, and where each segment is
+            char buf[1024];
+            int len = 0;
+            const auto& B = t->rag.Bodies();
+            for (size_t i = 0; i < B.size() && len < int(sizeof buf) - 64; ++i) {
+                len += std::snprintf(buf + len, sizeof buf - len, " %zu:v%.2f w%.2f y%.2f", i, rd::Len(B[i].v),
+                                     rd::Len(B[i].omega), B[i].x.y - t->floorY);
+            }
+            g_api->Log("frozen at 8 s h=%p zone=%d tone@freeze arms %.2f legs %.2f trunk %.2f segs(v m/s, w rad/s, y m):%s",
+                       t->human, int(t->rag.HitZone()), t->rag.Tone(rd::GArmL), t->rag.Tone(rd::GLegL),
+                       t->rag.Tone(rd::GTrunk), buf);
+            LogPlanes("frozen", t->human, t->rag);
+        }
     }
     WritePose(*t, sk);
 }
@@ -1458,6 +1555,7 @@ int UpdateTransformsPre(DK2ML_Regs* regs, void*)
 int TakeDamagePre(DK2ML_Regs* regs, void*)
 {
     void* h = dk2ml::Arg<void*>(regs, 0);
+    regs->scratch[0] = reinterpret_cast<uint64_t>(h);
     const void* d = dk2ml::Arg<const void*>(regs, 1);
     if (!h || !d) {
         return DK2ML_CALL_ORIGINAL;
@@ -1500,12 +1598,9 @@ int TakeDamagePre(DK2ML_Regs* regs, void*)
     return DK2ML_CALL_ORIGINAL;
 }
 
-int DiePre(DK2ML_Regs* regs, void*)
+// Runs right after the game's (inlined) Die, which used to be our pre-hook target.
+void OnDie(void* h, float entYawPre)
 {
-    void* h = dk2ml::Arg<void*>(regs, 0);
-    if (!h) {
-        return DK2ML_CALL_ORIGINAL;
-    }
     ++g_deaths;
     int now = GameTimeMs();
     LastHit* rec = FindHit(h);
@@ -1522,19 +1617,25 @@ int DiePre(DK2ML_Regs* regs, void*)
     Vec3 fwd = E_forward(h);
     float wallD = Ray(h, pelvisW, fwd, 3.0f, &wallHit);
     VLog("die h=%p t=%d sinceMissionStart=%dms hp=%.1f anim=%s sinceLastHit=%dms explosive=%d "
-               "fromPos=(%.3f,%.3f,%.3f) pelvis=(%.3f,%.3f,%.3f) floorRay=%.3f floorY=%.3f wallRay(fwd)=%.3f",
+               "fromPos=(%.3f,%.3f,%.3f) pelvis=(%.3f,%.3f,%.3f) floorRay=%.3f rayHitY=%.3f originY=%.3f wallRay(fwd)=%.3f",
                h, now, now - g_missionStartMs, E_health(h), PrimaryAnimName(h), rec ? now - rec->timeMs : -1,
                rec ? rec->explosive : 0, rec ? rec->fromPos.x : 0.f, rec ? rec->fromPos.y : 0.f,
                rec ? rec->fromPos.z : 0.f, pelvisW.x, pelvisW.y, pelvisW.z, floorD, floorD >= 0 ? floorHit.y : 0.f,
-               wallD);
+               o.y, wallD);
 
     if (g_enabled && IsDead(h) && !FindTracked(EC_animMgr(h))) {
         void* sk = SkeletonOf(h);
         const char* missing = "";
         auto t = std::make_unique<Tracked>();
         t->human = h;
+        t->entYawPre = entYawPre;
+        t->entYawDie = EntityYaw(h);
+        t->trDie = EntityTr(h);
+        t->relYawDie = BodyRelYaw(h); // bones not yet updated since Die: the last displayed pose, relative to the entity
         t->animMgr = EC_animMgr(h);
-        t->floorY = floorD >= 0 ? floorHit.y : o.y;
+        // the floor where the game stands the human, not the pelvis ray: a pelvis over furniture (or inside an
+        // unwalkable gap's collision) at death made that the infinite floor plane, and bodies floated at bed height
+        t->floorY = std::isfinite(o.y) ? o.y : floorD >= 0 ? floorHit.y : 0.f; // (LOG 2026-11-28 floating at bed height)
         if (!sk) {
             g_api->Log("ragdoll skipped h=%p: no skeleton", h);
             ++g_stats.skipped;
@@ -1553,7 +1654,35 @@ int DiePre(DK2ML_Regs* regs, void*)
             g_tracked.push_back(std::move(t));
         }
     }
+}
+
+// v113: Die is inlined in Net_SerializeStateRead. Read-only observer: save hp before, and after the call fire OnDie on
+// the inlined Die's own condition (hp changed, new <= 0, old > 0 or old == -10000 incapacitated; FINDINGS "v113").
+int NetStateReadPre(DK2ML_Regs* regs, void*)
+{
+    void* h = dk2ml::Arg<void*>(regs, 0);
+    regs->scratch[0] = reinterpret_cast<uint64_t>(h);
+    float hp = h ? E_health(h) : 0.f;
+    std::memcpy(&regs->scratch[1], &hp, sizeof hp);
+    float yaw = h && hp > 0.f ? EntityYaw(h) : 0.f; // LOG 2026-11-28: facing before a possible death
+    std::memcpy(&regs->scratch[2], &yaw, sizeof yaw);
     return DK2ML_CALL_ORIGINAL;
+}
+
+void NetStateReadPost(DK2ML_Regs* regs, void*)
+{
+    void* h = reinterpret_cast<void*>(regs->scratch[0]);
+    if (!h) {
+        return;
+    }
+    float before;
+    std::memcpy(&before, &regs->scratch[1], sizeof before);
+    float after = E_health(h);
+    if (after != before && after <= 0.f && (before > 0.f || before == -10000.f)) {
+        float yawPre;
+        std::memcpy(&yawPre, &regs->scratch[2], sizeof yawPre);
+        OnDie(h, yawPre);
+    }
 }
 
 // --- shadow test (dev only, LOG F): invisible ragdolls from living humans' poses, in the real map geometry ---
@@ -1617,7 +1746,7 @@ void ShadowFrame()
             Vec3 pw = rd::TransformPoint(EntityTr(h), N_global(NodeAt(sk, s.map.start[rd::Pelvis])).Translation());
             Vec3 fh{};
             float fd = Ray(h, pw, {0, -1, 0}, 3.0f, &fh);
-            s.floorY = fd >= 0 ? fh.y : E_origin(h).y;
+            s.floorY = E_origin(h).y; // as real deaths (LOG 2026-11-28 floating at bed height)
             s.state = 1;
             continue;
         }
@@ -1902,8 +2031,8 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo*)
         {"Human_Client::Update", HumanUpdate.Address(), HumanUpdatePre, nullptr},
         {"KHM::CAnimationManager::UpdateTransforms", UpdateTransforms.Address(), UpdateTransformsPre,
          UpdateTransformsPost},
-        {"Human_Client::TakeDamage", TakeDamage.Address(), TakeDamagePre, nullptr},
-        {"Human_Client::Die", Die.Address(), DiePre, nullptr},
+        {"Human_Client::TakeDamage", TakeDamage.Address(), TakeDamagePre, TakeDamagePost},
+        {"Human_Client::Net_SerializeStateRead (Die)", NetStateRead.Address(), NetStateReadPre, NetStateReadPost},
     };
     for (const H& h : hooks) {
         bool ok = dk2ml::Hook(api, h.target, h.pre, h.post);
@@ -1915,12 +2044,6 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo*)
     api->Log("M6 stumble: stunTime %s, DAMAGE_MELEE %s, m_isCrouched %s%s", D_stun.Resolved() ? "ok" : "MISSING",
              DmgMelee.Resolved() ? "ok" : "MISSING", H_crouched.Resolved() ? "ok" : "missing (anim name fallback)",
              D_stun.Resolved() && DmgMelee.Resolved() ? "" : ": stumble off");
-    if (AddHurtAnimation.Resolved()) { // M3b, optional: without it every flinch uses the fallback duration
-        bool hurt = dk2ml::Hook(api, AddHurtAnimation.Address(), AddHurtPre, AddHurtPost);
-        api->Log("hook Human_Client::AddHurtAnimation: %s", hurt ? "ok" : "FAILED (flinch uses the fallback duration)");
-    } else {
-        api->Log("hook Human_Client::AddHurtAnimation: name missing (flinch uses the fallback duration)");
-    }
     bool ok = dk2ml::On(api, DK2ML_EVENT_FRAME, OnFrame) && dk2ml::On(api, DK2ML_EVENT_STATE_CHANGED, OnStateChanged) &&
               dk2ml::On(api, DK2ML_EVENT_MAP_LOADED, OnMapLoaded);
     if (!ok) {
@@ -1935,5 +2058,7 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo*)
     api->Log("advanced: linearDamping %.3f angularDamping %.3f friction %.2f/%.2f sleepThreshold %.4f bodyMassKg %.0f "
              "tone head/trunk/arms/legs %.2f/%.2f/%.2f/%.2f", g_adv.linDamp, g_adv.angDamp, g_adv.sFric, g_adv.dFric,
              g_adv.sleep, g_adv.mass, g_adv.tone[0], g_adv.tone[1], g_adv.tone[2], g_adv.tone[3]);
+    api->Log("M8: residualTone %.2f residualEnd %.1f s shoulderK %.0f; M9 fenceChance %.2f", g_residualTone, g_residualEnd,
+             g_shoulderK, g_fenceChance);
     return 0;
 }

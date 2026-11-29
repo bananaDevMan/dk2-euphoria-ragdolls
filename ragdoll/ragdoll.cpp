@@ -236,6 +236,7 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
     const V3 fwd{0, 0, 1};
     std::copy(bindQ, bindQ + kSegCount, bindQ_);
     clutchArm_ = -1;
+    fenceArm_ = -1; // DESIGN M9: a reused Ragdoll or a later SetHit starts without the fence
     chestFwdLocal_ = InvRotate(bindQ[Chest], fwd); // the character's forward in the chest segment frame (DESIGN M4a)
     catch_ = params.catchFall ? 1 : 0;
     reachOk_ = false;
@@ -298,6 +299,11 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
                 }
             }
         }
+        // DESIGN M8: shoulders (the ball joints without an ellipse); softMargin is set per step. Elbows/knees: their
+        // stop contacts are at the straight end (a normal lock), and a flexion zone propped bodies on seats (LOG M8)
+        if (!j.ellipse && j.type == Joint::Ball && params.softZoneK > 0) {
+            j.softCompliance = 1.0 / (params.softZoneK * std::pow(params.massKg / 80.0, 4.0 / 3.0));
+        }
         j.driveTarget = Conj(bodies_[p].q) * bodies_[s].q; // the death pose (DESIGN M3a); off until a tone is set
         joints_.push_back(j);
     }
@@ -308,6 +314,13 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
     for (int s = 0; s < kSegCount; ++s) {
         double comLen = kSeg[s].comFrac * len[s];
         capsules_.push_back({s, {0, -comLen, 0}, {0, len[s] - comLen, 0}, kSeg[s].radius});
+    }
+    // Self-collision shapes: the forearms extend past the wrist by handFrac × their length, so the hand (which
+    // follows the forearm rigidly with no shape) can't pass into the head or trunk (LOG hands). Only self-collision
+    // uses them; capsules_ (clutch IK, catch, ragdoll-vs-ragdoll, diagnostics) keep ending at the wrist.
+    selfCaps_ = capsules_;
+    for (Seg f : {ForearmL, ForearmR}) {
+        selfCaps_[f].b.y += params.handFrac * len[f];
     }
     for (int i = 0; i < kSegCount; ++i) {
         for (int k = i + 1; k < kSegCount; ++k) {
@@ -561,15 +574,31 @@ int Ragdoll::StartBehind(const World* world, int* firstSeg) const
     return n;
 }
 
+double Ragdoll::ResidualTone(Group g) const
+{
+    // DESIGN M8 slow fade, only on groups the M3a schedule tones (a shot leg and head shots stay limp)
+    const double rEnd = std::max(params_.residualEnd, 1.0); // > 0.8: the fade starts after the M3a schedule
+    if (zone_ == Zone::Cns || time_ >= rEnd || ToneAt(zone_, g, 0) <= 0) {
+        return 0.0;
+    }
+    return params_.residualTone * std::min(1.0, (rEnd - time_) / (rEnd - 0.8));
+}
+
 double Ragdoll::Tone(Group g) const
 {
     double base = ToneAt(zone_, g, time_);
     if (g != GArmL && g != GArmR) {
         return base;
     }
-    if (clutchArm_ >= 0 && GroupOf(Seg(clutchArm_)) == g) { // DESIGN M4b: from 0.05 s, held until sleep, 0 over 3.0-3.5 s
+    if (fenceArm_ >= 0) { // DESIGN M9: both arms tense for the hold, then release smoothly over kFenceRelease
+        const double x = std::clamp((time_ - fenceHold_) / kFenceRelease, 0.0, 1.0);
+        return (1 - x) * (1 - x) * (1 + 2 * x); // smoothstep down: zero slope at both ends (a soft start, review)
+    }
+    if (clutchArm_ >= 0 && GroupOf(Seg(clutchArm_)) == g) { // DESIGN M4b: from 0.05 s, held to `hold`, 0 over hold..hold+0.5 s
         const double c = params_.clutchTone;
-        return time_ < 0.05 ? base : time_ <= 3.0 ? c : std::max(0.0, c * (3.5 - time_) / 0.5);
+        // held past the M8 residual fade (+1 s), so the hand stays on the wound while the body still moves
+        const double hold = params_.residualTone > 0 ? std::max(3.0, std::max(params_.residualEnd, 1.0) + 1.0) : 3.0;
+        return time_ < 0.05 ? base : time_ <= hold ? c : std::max(0.0, c * (hold + 0.5 - time_) / 0.5);
     }
     switch (catch_) { // DESIGN M4a arm tone
     case 1: return reachOk_ ? params_.catchTone : base;
@@ -641,6 +670,60 @@ void Ragdoll::UpdateCatch()
         Q want = FromTo(axis, Norm(d)) * U.q;
         sh.driveTarget = Conj(bodies_[sh.a].q) * want;
         el.driveTarget = Conj(U.q) * bodies_[fa].q; // hold the elbow as it is
+    }
+}
+
+void Ragdoll::SetFence(int extendArm, double hold)
+{
+    if (!active_ || zone_ != Zone::Cns || (extendArm != UpperArmL && extendArm != UpperArmR) || hold <= 0) {
+        return;
+    }
+    fenceArm_ = extendArm;
+    fenceHold_ = hold;
+}
+
+V3 Ragdoll::ChestForward() const
+{
+    const Body& chest = bodies_[Chest];
+    V3 up = Rotate(chest.q, {0, 1, 0}), fwd = Rotate(chest.q, chestFwdLocal_);
+    fwd = fwd - up * Dot(fwd, up);
+    return Len(fwd) > 1e-6 ? Norm(fwd) : fwd;
+}
+
+// FENCE (DESIGN M9, RESEARCH §10): one arm points forward from the chest with the elbow straight, the other hangs bent
+// at the elbow (~110°). Targets follow the chest every step, so the pose rides the fall. During the release the arms
+// hold whatever pose they are in while the tone fades, so they sink under their own weight (no active push).
+void Ragdoll::UpdateFence()
+{
+    if (fenceArm_ < 0 || time_ > fenceHold_ + kFenceRelease) {
+        return;
+    }
+    const Body& chest = bodies_[Chest];
+    const V3 up = Rotate(chest.q, {0, 1, 0});
+    const V3 fwd = ChestForward();
+    if (Len(fwd) < 0.5) {
+        return; // chest edge-on to its forward (rare, momentary): keep the previous step's targets
+    }
+    const V3 left = Cross(up, fwd); // +X = the character's left (model space: Y up, Z forward)
+    for (Seg ua : {UpperArmL, UpperArmR}) {
+        const Seg fa = Seg(ua + 1);
+        const V3 side = ua == UpperArmL ? left : left * -1.0;
+        Joint& sh = joints_[ua - 1];
+        Joint& el = joints_[fa - 1];
+        const Body& U = bodies_[ua];
+        const Body& F = bodies_[fa];
+        if (time_ > fenceHold_) { // release: hold the current pose; the fading tone lets gravity lower the arms (kFenceRelease)
+            sh.driveTarget = Conj(bodies_[sh.a].q) * U.q;
+            el.driveTarget = Conj(U.q) * F.q;
+            continue;
+        }
+        const bool extend = ua == fenceArm_;
+        const V3 d = extend ? fwd + up * 0.15 + side * 0.15 : up * -0.7 + fwd * 0.5 + side * 0.3;
+        const double flex = extend ? 0.1 : 1.9; // rad
+        const Q want = FromTo(Rotate(U.q, {0, 1, 0}), Norm(d)) * U.q;
+        sh.driveTarget = Conj(bodies_[sh.a].q) * want;
+        const double cur = std::acos(std::clamp(Dot(Rotate(U.q, {0, 1, 0}), Rotate(F.q, {0, 1, 0})), -1.0, 1.0));
+        el.driveTarget = AxisAngle(el.axisA, flex - cur) * (Conj(U.q) * F.q);
     }
 }
 
@@ -754,10 +837,15 @@ void Ragdoll::SetHit(Zone zone, V3 push, double severity, bool clutch)
     }
     zone_ = zone;
     clutchArm_ = -1;
+    for (Seg f : {ForearmL, ForearmR}) { // the hands back (a reused ragdoll or a later SetHit; the clutch shortens one)
+        selfCaps_[f].b = capsules_[f].b * (1 + params_.handFrac) - capsules_[f].a * params_.handFrac;
+    }
+    fenceArm_ = -1; // DESIGN M9: a reused Ragdoll or a later SetHit starts without the fence
     if (clutch && zone != Zone::None && zone != Zone::Cns) { // DESIGN M4b wound point (the game gives no hit position)
         bool leftSide = zone == Zone::LegL || (zone == Zone::Torso && Dot(push, LeftDir()) < 0); // shot from the left
         woundSeg_ = zone == Zone::Torso ? Spine : zone == Zone::LegL ? ThighL : ThighR;
         clutchArm_ = leftSide ? UpperArmL : UpperArmR;
+        selfCaps_[clutchArm_ + 1].b = capsules_[clutchArm_ + 1].b; // the clutching hand rests on the wound (LOG hands)
         const Capsule& c = capsules_[woundSeg_];
         V3 fwd = InvRotate(bindQ_[woundSeg_], {0, 0, 1}), left = InvRotate(bindQ_[woundSeg_], {1, 0, 0});
         // torso: mid belly; leg: top of the thigh (mid-thigh is out of reach, 0.70 m vs 0.54, LOG M4b)
@@ -806,16 +894,30 @@ void Ragdoll::Step(double dt, const World* world, const std::vector<StaticCapsul
     time_ += dt;
     UpdateCatch();
     UpdateClutch();
+    UpdateFence();
     const double kScale = std::pow(params_.massKg / 80.0, 4.0 / 3.0);
     bool toned = false;
     for (Joint& j : joints_) { // joint above segment j.b takes that segment's group
-        double tone = Tone(GroupOf(Seg(j.b)));
+        const double active = Tone(GroupOf(Seg(j.b)));
+        const double tone = DriveTone(GroupOf(Seg(j.b)));
         j.driveStiffness = tone * params_.toneK[GroupOf(Seg(j.b))] * kScale;
+        // DESIGN M8: the end-range zone acts unless a reaction (catch, clutch, M3a schedule) drives the limb; the
+        // residual tone is passive-like and keeps it (review: else the zone was off for ~3 s of every torso death)
+        j.softMargin = active > 0 || j.softCompliance < 0 ? 0 : params_.softMarginDeg * kDeg;
         toned = toned || (tone > 0 && (clutchArm_ < 0 || GroupOf(Seg(j.b)) != GroupOf(Seg(clutchArm_)))); // M4b: may sleep holding
     }
     CollectPlanes(world, dt);
     static const std::vector<StaticCapsule> kNone;
-    StepFrame(bodies_, joints_, shapes_, planes_, params_.solver, dt, capsules_, selfPairs_, others ? *others : kNone);
+    SolverParams sp = params_.solver; // settle ramp (RagdollParams::settleRamp)
+    const double rampFrom = std::max(params_.maxSimTime - params_.settleRamp, 0.5 * params_.maxSimTime);
+    const double rampLen = params_.maxSimTime - rampFrom;
+    if (!toned && params_.settleRamp > 0 && rampLen > 0 && time_ > rampFrom) {
+        const double extra = params_.settleDamping * std::min(1.0, (time_ - rampFrom) / rampLen);
+        sp.linearDamping += 0.3 * extra; // light: a late fall must not look like slow motion (review)
+        sp.angularDamping += extra;
+    }
+    // self-collision with the hands (selfCaps_); other ragdolls with the wrist-ended capsules_, as they see us
+    StepFrame(bodies_, joints_, shapes_, planes_, sp, dt, selfCaps_, selfPairs_, others ? *others : kNone, &capsules_);
     for (Body& b : bodies_) { // spin cap instead of failing (DESIGN §7); NaN fails the Len test and stays for the check
         double w = Len(b.omega);
         if (w > params_.maxSpin) {
@@ -880,7 +982,7 @@ double Ragdoll::MaxSelfPenetration(int* worstPair) const
 {
     double e = 0;
     for (size_t i = 0; i < selfPairs_.size(); ++i) {
-        double d = CapsulePenetration(bodies_, capsules_[selfPairs_[i].i], capsules_[selfPairs_[i].j]);
+        double d = CapsulePenetration(bodies_, selfCaps_[selfPairs_[i].i], selfCaps_[selfPairs_[i].j]);
         if (d > e) {
             e = d;
             if (worstPair) {
@@ -889,6 +991,19 @@ double Ragdoll::MaxSelfPenetration(int* worstPair) const
         }
     }
     return e;
+}
+
+int Ragdoll::JointsNearStop(double margin, long long* perSeg) const
+{
+    int n = 0;
+    for (const Joint& j : joints_) {
+        bool near = NearStop(bodies_, j, margin) > 0;
+        n += near;
+        if (perSeg && near) {
+            ++perSeg[j.b];
+        }
+    }
+    return n;
 }
 
 double Ragdoll::MaxSoftLimitExcess(int* worstSeg) const

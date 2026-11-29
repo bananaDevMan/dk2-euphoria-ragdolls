@@ -303,6 +303,39 @@ int main()
         assert((f[0].shapeMask & 1) && !(f[1].shapeMask & 1));
     }
 
+    // DESIGN M8: a shoulder-like ball joint swung toward its 60° cone meets resistance inside the 10° soft zone (slower
+    // there than without it) and never passes the hard stop by more than a degree.
+    {
+        auto run = [&](bool zone, double* speedInBand, double* maxSwing) {
+            Body anchor;
+            std::vector<Body> bs = {anchor, Box({0, -0.15, 0}, 2, {0.04, 0.15, 0.04})};
+            bs[1].omega = {0, 0, 8};
+            Joint j;
+            j.a = 0; j.b = 1; j.ra = {0, 0, 0}; j.rb = {0, 0.15, 0};
+            j.axisA = j.axisB = {0, -1, 0}; j.refA = j.refB = {1, 0, 0};
+            j.swingMax = 60 * kPi / 180; j.twistMin = -75 * kPi / 180; j.twistMax = 75 * kPi / 180;
+            if (zone) {
+                j.softMargin = 10 * kPi / 180;
+                j.softCompliance = 1.0 / 50;
+            }
+            *speedInBand = -1;
+            *maxSwing = 0;
+            for (int f = 0; f < 120; ++f) {
+                StepFrame(bs, {j}, {}, {}, noGravity, 1.0 / 60);
+                double sw = AngleBetween(Rotate(bs[0].q, j.axisA), Rotate(bs[1].q, j.axisB)) * 180 / kPi;
+                if (*speedInBand < 0 && sw >= 57) *speedInBand = Len(bs[1].omega);
+                *maxSwing = std::fmax(*maxSwing, sw);
+            }
+            return Finite(bs);
+        };
+        double vOn, vOff, mOn, mOff;
+        assert(run(true, &vOn, &mOn) && run(false, &vOff, &mOff));
+        std::fprintf(stderr, "M8 zone: speed at 57° on %.3f off %.3f, max swing on %.2f off %.2f\n", vOn, vOff, mOn, mOff);
+        assert(vOff > 0 && (vOn < 0 || vOn < 0.9 * vOff)); // slowed (or stopped) inside the band
+        assert(mOff > 59 && mOff <= 61 && mOn > 50 && mOn < 58); // off: hits the stop; on: held inside the band
+        assert(SoftLimitExcess({Body{}, Body{}}, Joint{}) == 0); // no zone, no ellipse: nothing
+    }
+
     std::puts("test_xpbd: ok");
     return 0;
 }

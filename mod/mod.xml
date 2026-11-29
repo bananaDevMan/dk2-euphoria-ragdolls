@@ -3,7 +3,7 @@
 	description="Physics-driven, Euphoria-style deaths and hit reactions. Bodies fall with weight and momentum, catch their fall, clutch wounds, collapse limp on head shots, stagger under fire, stumble when flashed, and land on dropped weapons and debris. Cosmetic and client-side only: hits, AI and gameplay are unchanged. Every behaviour can be switched off or tuned in the Modloader settings. Requires the Door Kickers 2 Modloader (dk2ml)."
 	author="bananaDevMan"
 	tags="Other"
-	changeNotes="v1.0.1: first public release. Fixes the name and version shown in the mod list."
+	changeNotes="v1.1: limbs keep a little muscle tone as they fall and shoulders stiffen near their limits; head shots can tense the arms for a moment (the &quot;fencing response&quot;); no more snap when a staggering enemy dies; no more bodies floating at bed or desk height; hands no longer clip into heads. Works with game version 113."
 	languageMod=""
-	gameVersion="112"
+	gameVersion="113"
 />

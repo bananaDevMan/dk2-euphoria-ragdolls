@@ -13,7 +13,12 @@ gameplay are exactly the same as in the unmodded game. Only how bodies move chan
   position and aim don't change.
 - **Stunned:** flashbangs and frags make humans stagger around dazed, shield their eyes and flail, or duck, for exactly
   as long as the game's own stun.
-- **Collisions:** bodies collide with walls, furniture and each other, and with dropped weapons and debris.
+- **Muscle tone:** limbs keep a little tone for a few seconds after death, and shoulders stiffen near their limits
+  instead of stopping dead.
+- **Head-shot tensing:** some head shots stiffen the arms for 1-3 s (one out, one bent) before the body goes limp, as
+  seen after head impacts.
+- **Collisions:** bodies collide with walls, furniture and each other (hands included), and with dropped weapons and
+  debris.
 
 ## Requirements
 - The Door Kickers 2 Modloader (dk2ml). Install it first; see its README.
@@ -29,7 +34,8 @@ Esc menu → Modloader settings → **Euphoria Ragdolls**. Changes apply to the 
 - **Hit push:** how hard a killing bullet pushes the hit body part. 1 = realistic (scaled by the weapon).
 - **Zone weights:** for kills that aren't critical hits, how often bodies drop limp, crumple or buckle at the legs.
 - **Joint realism:** keeps hips, spine and neck within human ranges. 200 = tested default.
-- **Clutch wound chance, Flinch strength, Stun duck chance.**
+- **Muscle tone after death, Muscle fade time, Shoulder resistance:** how much the limbs resist after death.
+- **Head-shot tensing chance, Clutch wound chance, Flinch strength, Stun duck chance.**
 - **Verbose log:** writes every hit and death to `dk2ml.log`. Turn it on when reporting a bug.
 - **Advanced (physics):** damping, friction, rest threshold, body mass and muscle tone for each body part. The defaults
   are the tested values. These are also in `settings.ini`, section `[advanced]`, if you'd rather edit the file.

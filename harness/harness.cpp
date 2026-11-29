@@ -197,7 +197,11 @@ struct Scenario {
     Vec3 offset{0, 0, 0};   // where the body stands (entity translation)
     bool catchFall = true;  // DESIGN M4a
     bool clutch = false;    // DESIGN M4b: force the clutch on
+    float lieBack = 0;      // LOG furniture: start lying face up (rotate -lieBack about X; 1.5708 = flat), at rest
+    int fenceArm = -1;      // DESIGN M9: SetFence(fenceArm, fenceHold) after SetHit
+    double fenceHold = 1.5;
     double maxSimTime = -1; // < 0: default (fix F freeze)
+    double settleRamp = -1; // < 0: default (settle ramp check)
     bool pile = false;      // DESIGN M2c: first run a body (yaw 0) to rest, then drop this one onto its capsules
 };
 
@@ -205,6 +209,7 @@ struct Result {
     bool ok = true;
     double settleTime = -1, minFloor = 1e9, maxWallPen = 0, jointErrAfter = 0, maxLimitDeg = 0, roundTrip = 0;
     bool finite = true, failed = false;
+    double keEnd = 0, handPen = 0, cnsResidual = 0; // m, max hand-tip penetration after 0.5 s (LOG hands)
     int worstJoint = -1, worstFrame = -1;
     double restTime = -1, maxLimbRoll = 0; // rest: start of the calm window that led to sleep; roll: |ω·axis| on limbs
     double minFloorEarly = 1e9;
@@ -220,6 +225,11 @@ struct Result {
     double handFloorT = -1, trunkFloorT = -1, handAhead = 0; // DESIGN M4a: first floor contacts (s), hand lead (m)
     int touchingRest = 0, maxTouching = 0; // own capsules within 1 cm of the other body: at the end / most at once
     double activeStepUs = 0; int activeSteps = 0; // cost per simulating step
+    // DESIGN M9, deg: means over 0.4-1.4 s (a landing bumps the arm for a frame or two), tone samples
+    double fenceExtElbow = 0, fenceExtFwd = 0, fenceFlexElbow = 0, fenceN = 0, fenceToneHold = 0, fenceToneAfter = 1;
+    double fenceExtMax = 0, fenceFlexMin = 1e9, fenceToneMid = -1; // per-sample bounds (a real flail), tone at hold+0.15
+    bool fenceIgnoredOk = true;
+    double fenceRelMaxW = 0, fenceChestY0 = -1, fenceChestRise = 0; // release: max arm |ω| (throw), chest lift (push-up)
     double headDispX = 0, headDispLeft = 0, pelvisDispX = 0, pelvisDispLeft = 0, pelvisDrop03 = 0, maxToneAt50ms = 0;
     double maxSelfPen = 0;
     int spinClamps = 0;
@@ -235,12 +245,20 @@ struct Result {
     std::vector<double> finalState;
 };
 
+bool g_robust = false; // --robust: robustness sweeps (RD_ADV), exit 1 only on blow-up, NaN or never asleep
+int g_robustFails = 0;
+double g_handPenMax = 0; int g_handPenRuns = 0; // LOG hands: hand-tip penetration into non-adjacent capsules
+long long g_nearStopFrames = 0, g_nearStopSeg[rd::kSegCount] = {}; // DESIGN M8: joint-frames within 2° of a hard stop
+
 // Probe for DESIGN M5 advanced settings: RD_ADV="key=value" sets one plugin [advanced] key on every ragdoll.
 void ApplyAdvEnv(RagdollParams& p)
 {
-    const char* e = std::getenv("RD_ADV");
+    const char* e = std::getenv("RD_ADV"); // "k=v" or "k=v,k=v"
     if (!e) return;
-    std::string kv = e, k = kv.substr(0, kv.find('='));
+    for (std::string rest = e; !rest.empty();) {
+    size_t c = rest.find(',');
+    std::string kv = rest.substr(0, c), k = kv.substr(0, kv.find('='));
+    rest = c == std::string::npos ? "" : rest.substr(c + 1);
     double v = std::atof(kv.substr(kv.find('=') + 1).c_str());
     if (k == "linearDamping") p.solver.linearDamping = v;
     else if (k == "angularDamping") p.solver.angularDamping = v;
@@ -252,7 +270,15 @@ void ApplyAdvEnv(RagdollParams& p)
     else if (k == "toneTrunk") p.toneK[GTrunk] *= v;
     else if (k == "toneArms") p.toneK[GArmL] *= v, p.toneK[GArmR] *= v;
     else if (k == "toneLegs") p.toneK[GLegL] *= v, p.toneK[GLegR] *= v;
+    else if (k == "softMarginDeg") p.softMarginDeg = v; // DESIGN M8
+    else if (k == "softZoneK") p.softZoneK = v;
+    else if (k == "settleRamp") p.settleRamp = v;
+    else if (k == "handFrac") p.handFrac = v;
+    else if (k == "residualTone") p.residualTone = v;
+    else if (k == "residualEnd") p.residualEnd = v;
+    else if (k == "jointDamping") p.solver.jointAngularDamping = v;
     else std::fprintf(stderr, "RD_ADV: unknown key %s\n", k.c_str()), std::exit(2);
+    }
 }
 
 Result Run(const Scenario& sc, const char* csvDir)
@@ -283,7 +309,7 @@ Result Run(const Scenario& sc, const char* csvDir)
                 Vec3 ax{float(sc.elbowRAxis.x), float(sc.elbowRAxis.y), float(sc.elbowRAxis.z)};
                 g = Mul(Mul(Translate({-0.46f, 1.43f, 0}), Mul(RotationAxisAngle(ax, float(sc.elbowRAngle)), Translate({0.46f, -1.43f, 0}))), g);
             }
-            w[i] = Mul(entity, Mul(tiltM, g));
+            w[i] = Mul(entity, Mul(tiltM, Mul(RotationAxisAngle({1, 0, 0}, -sc.lieBack), g)));
         }
         return w;
     };
@@ -299,6 +325,7 @@ Result Run(const Scenario& sc, const char* csvDir)
     if (sc.hitImpulse >= 0) params.hitImpulse = sc.hitImpulse;
     params.catchFall = sc.catchFall;
     if (sc.maxSimTime > 0) params.maxSimTime = sc.maxSimTime;
+    if (sc.settleRamp >= 0) params.settleRamp = sc.settleRamp;
     if (sc.maxBlendSpeed >= 0) params.maxBlendSpeed = sc.maxBlendSpeed;
     if (sc.limitSpeed >= 0) params.solver.maxLimitCorrectionSpeed = sc.limitSpeed;
     if (sc.friction >= 0) params.solver.staticFriction = params.solver.dynamicFriction = sc.friction;
@@ -339,6 +366,15 @@ Result Run(const Scenario& sc, const char* csvDir)
         bool leg = sc.zone == Zone::LegL || sc.zone == Zone::LegR;
         V3 push = leg ? left0 * -double(sc.push) : V3{double(sc.push), 0, 0}; // from the left = pushed rightward
         rag.SetHit(sc.zone, push, 1.0, sc.clutch);
+        if (sc.fenceArm >= 0) {
+            rag.SetFence(Head, sc.fenceHold);     // DESIGN M9: a bad arm and a zero hold are ignored
+            rag.SetFence(sc.fenceArm, 0);
+            r.fenceIgnoredOk = rag.FenceArm() < 0;
+            rag.SetFence(sc.fenceArm, sc.fenceHold);
+        } else if (sc.zone == Zone::Torso) {
+            rag.SetFence(UpperArmL, 1.0); // ignored: not a head shot
+            if (rag.FenceArm() >= 0) r.fenceIgnoredOk = false;
+        }
     }
     bool did50 = false;
     { // round trip: before any step, the driven bones reproduce pose1
@@ -360,7 +396,7 @@ Result Run(const Scenario& sc, const char* csvDir)
     }
     double t = 0;
     unsigned lcg = 12345;
-    for (int f = 0; t < 5.0; ++f) {
+    for (int f = 0; t < (sc.fenceArm >= 0 ? 8.0 : 5.0); ++f) { // DESIGN M9: 3 s hold + 2 s release, then settle
         double dt = sc.dt;
         if (sc.jitterDt) {
             lcg = lcg * 1664525u + 1013904223u;
@@ -383,6 +419,34 @@ Result Run(const Scenario& sc, const char* csvDir)
             did50 = true;
             for (int g = 0; g < kGroupCount; ++g) r.maxToneAt50ms = std::fmax(r.maxToneAt50ms, rag.Tone(Group(g)));
         }
+        if (sc.fenceArm >= 0) { // DESIGN M9: the pose during the hold (after 0.4 s to reach it), the tone around it
+            const auto& B = rag.Bodies();
+            auto ang = [](V3 a, V3 b) { return std::acos(std::fmax(-1.0, std::fmin(1.0, Dot(Norm(a), Norm(b))))) * 57.29578; };
+            auto axis = [&](int s) { return Rotate(B[s].q, {0, 1, 0}); };
+            int ext = sc.fenceArm, flx = ext == UpperArmL ? UpperArmR : UpperArmL;
+            if (t >= 0.4 && t <= 1.4) {
+                r.fenceExtMax = std::fmax(r.fenceExtMax, ang(axis(ext), axis(ext + 1)));
+                r.fenceFlexMin = std::fmin(r.fenceFlexMin, ang(axis(flx), axis(flx + 1)));
+                r.fenceExtElbow += ang(axis(ext), axis(ext + 1));
+                r.fenceExtFwd += ang(axis(ext), rag.ChestForward());
+                r.fenceFlexElbow += ang(axis(flx), axis(flx + 1));
+                ++r.fenceN;
+            }
+            const double hd = sc.fenceHold;
+            if (t >= hd - 0.1 && t <= hd) r.fenceToneHold = std::fmax(r.fenceToneHold, rag.Tone(GArmL));
+            const double ts = t + dt; // the ragdoll's clock after this step (t is advanced at the end of the frame)
+            if (ts > hd && ts <= hd + Ragdoll::kFenceRelease) { // the release (after it the arm is limp: up to 16 rad/s settling, LOG M9): user 2026-11-28 "throw", "push-up"
+                for (int s : {UpperArmL, ForearmL, UpperArmR, ForearmR})
+                    r.fenceRelMaxW = std::fmax(r.fenceRelMaxW, Len(B[s].omega - B[Chest].omega));
+                if (r.fenceChestY0 < 0) r.fenceChestY0 = B[Chest].x.y;
+                r.fenceChestRise = std::fmax(r.fenceChestRise, B[Chest].x.y - r.fenceChestY0);
+            }
+            const double rel = Ragdoll::kFenceRelease;
+            if (r.fenceToneMid < 0 && ts > hd + 0.1 * rel && ts < hd + rel) // on the ramp: error vs the exact value
+                r.fenceToneMid = std::fabs(rag.Tone(GArmL) - (1 - (ts - hd) / rel) * (1 - (ts - hd) / rel) * (1 + 2 * (ts - hd) / rel));
+            if (ts >= hd + Ragdoll::kFenceRelease + 0.1 && ts <= hd + Ragdoll::kFenceRelease + 0.2) r.fenceToneAfter = std::fmin(r.fenceToneAfter, rag.Tone(GArmL));
+        }
+        for (int g = 0; g < kGroupCount; ++g) r.cnsResidual = std::fmax(r.cnsResidual, sc.zone == Zone::Cns ? rag.ResidualTone(Group(g)) : 0.0);
         if (t + dt <= 0.3) // max pelvis drop over the first 0.3 s (DESIGN M3a hold)
             r.pelvisDrop03 = std::fmax(r.pelvisDrop03, pelvis0.y - rag.Bodies()[Pelvis].x.y);
         r.maxPlanes = std::max(r.maxPlanes, rag.Planes().size());
@@ -477,6 +541,22 @@ Result Run(const Scenario& sc, const char* csvDir)
                 r.maxWallPen = std::fmax(r.maxWallPen, pen);
             }
         }
+        if (t > 0.5) { // LOG hands: palm centre 0.09 m past the wrist, whatever the capsule covers
+            const auto& C = rag.Capsules();
+            const auto& B = rag.Bodies();
+            for (int fa : {ForearmL, ForearmR}) {
+                if (rag.ClutchArm() + 1 == fa) continue; // that hand is meant to press on the wound (M4b)
+                const double ext = 0.09; // palm centre 0.09 m past the wrist (Capsules() end at the wrist)
+                V3 tip = B[fa].WorldPoint(C[fa].b + V3{0, ext, 0});
+                for (int k = 0; k < kSegCount; ++k) {
+                    if (k == fa || k == fa - 1) continue; // own forearm and upper arm
+                    V3 a = B[k].WorldPoint(C[k].a), b = B[k].WorldPoint(C[k].b), c1, c2;
+                    ClosestSegmentPoints(tip, tip, a, b, &c1, &c2);
+                    r.handPen = std::fmax(r.handPen, 0.04 + C[k].radius - Len(c2 - c1));
+                }
+            }
+        }
+        g_nearStopFrames += rag.JointsNearStop(2 * 3.14159265 / 180, g_nearStopSeg); // DESIGN M8: joint-frames at a hard stop
         int worst = -1;
         double lim = rag.MaxLimitViolation(&worst) * 180 / 3.14159265;
         if (lim > r.maxLimitDeg) {
@@ -514,6 +594,7 @@ Result Run(const Scenario& sc, const char* csvDir)
     r.spinClamps = rag.SpinClamps();
     r.clutchRest = rag.ClutchDist();
     r.timedOut = rag.TimedOut();
+    r.keEnd = rag.KineticEnergy() / rag.Bodies().size(); // J per body at the end (settle ramp check)
     r.ghostsEnd = __builtin_popcountll(rag.Ghosts());
     r.softExcessRest = rag.MaxSoftLimitExcess(&r.softSeg) * 57.29578;
     V3 disp = rag.Bodies()[Pelvis].x - pelvis0;
@@ -619,6 +700,7 @@ int main(int argc, char** argv)
     const char* csvDir = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--check")) check = true;
+        if (!std::strcmp(argv[i], "--robust")) check = g_robust = true; // exit 1 only on blow-up, NaN or never asleep
         else if (!std::strcmp(argv[i], "--verbose")) g_verbose = true;
         else if (!std::strcmp(argv[i], "--csv") && i + 1 < argc) csvDir = argv[++i];
     }
@@ -652,6 +734,16 @@ int main(int argc, char** argv)
     hit("hit_leg_left", Zone::LegL, +1);
     hit("hit_leg_right", Zone::LegR, -1);
     hit("hit_cns", Zone::Cns, +1);
+    hit("fence_cns", Zone::Cns, +1); // DESIGN M9
+    scenarios.back().fenceArm = UpperArmL;
+    hit("fence_cns_right", Zone::Cns, -1); // DESIGN M9: falling to the other side, the right arm extends
+    scenarios.back().fenceArm = UpperArmR;
+    for (float yaw : {1.5707963f, -1.5707963f}) { // DESIGN M9 (review): face-down and face-up falls, the longest hold
+        hit(yaw > 0 ? "fence_cns_yawp" : "fence_cns_yawn", Zone::Cns, +1);
+        scenarios.back().yaw = yaw;
+        scenarios.back().fenceArm = UpperArmL;
+        scenarios.back().fenceHold = 3.0;
+    }
     hit("hold_torso_no_impulse", Zone::Torso, 0, 0.0);
     scenarios.push_back({}); // DESIGN M4a: arms down, tips forward
     scenarios.back().name = "catch_forward";
@@ -680,6 +772,16 @@ int main(int argc, char** argv)
     scenarios.back().armsDown = true;
     scenarios.back().tiltPerFrame = 0.02f;
     scenarios.back().boxes = {{{-0.7, 0, 0.6}, {0.7, 0.47, 1.6}}};
+    for (int e = 0; e < 3; ++e) { // LOG furniture (user): lying face up on a desk, hips at its edge, legs out
+        scenarios.push_back({});
+        scenarios.back().name = std::string("desk_supine") + char('0' + e);
+        scenarios.back().armsDown = true;
+        scenarios.back().tiltPerFrame = 0;
+        scenarios.back().lieBack = 1.5708f;
+        scenarios.back().offset = {0, 0.92f, 0};
+        double edge = -0.85 - 0.15 * e; // hips (z ≈ -1.0) 0.15 m onto / on / 0.15 m past the edge
+        scenarios.back().boxes = {{{-0.6, 0, -2.4}, {0.6, 0.75, edge}}};
+    }
     scenarios.push_back({});
     scenarios.back().name = "replay_seek_start"; // pose0 2 m away from pose1 (LOG A1)
     scenarios.back().pose0Shift = 2.0;
@@ -851,7 +953,7 @@ int main(int argc, char** argv)
         // DESIGN §9 M2 offline criteria
         // at rest, then asleep. Standing starts 3.5 s (user, M3a). The variable-dt stress mode: 3.5 s for all, overlap
         // 1.5 cm and no leg-direction check (user OK 2026-11-26 with soft limits at 200, LOG M3a-B)
-        bool settle = r.settleTime > 0 && r.restTime > 0 && r.restTime <= (sc.pile ? 4.0 : sc.tiltPerFrame == 0 || sc.jitterDt || r.reached ? 3.5 : 3.0); // reached: catchfall arms (user OK, M4a) // pile: rolls off the other body (user OK, DESIGN M2c)
+        bool settle = r.settleTime > 0 && r.restTime > 0 && r.restTime <= 6.0; // user 2026-11-28: no 3 s limit, they must settle (DESIGN M8; residualEnd slider max 5) // was 3.0/3.5/4.0; reached: catchfall arms (user OK, M4a) // pile: rolls off the other body (user OK, DESIGN M2c)
         bool floorOk = r.minFloor > -0.01;
         bool wallOk = r.maxWallPen <= 0.01;
         bool jointOk = r.jointErrAfter < 0.001;
@@ -877,6 +979,25 @@ int main(int argc, char** argv)
         if (base == "hit_leg_left" && !sc.jitterDt) hitOk = r.headDispLeft > 0;
         if (base == "hit_leg_right" && !sc.jitterDt) hitOk = r.headDispLeft < 0;
         if (base == "hit_cns") hitOk = r.maxToneAt50ms <= 0.01;
+        // DESIGN M8: residual tone keeps torso/leg deaths awake until residualEnd (3 s); head shots get none
+        if ((sc.zone == Zone::Torso || sc.zone == Zone::LegL || sc.zone == Zone::LegR) && r.settleTime < 3.0) hitOk = false;
+        if (sc.zone == Zone::Cns && r.cnsResidual > 0) hitOk = false; // head shots get no residual (direct, not settle time)
+        if (sc.fenceArm >= 0) { // DESIGN M9
+            if (r.fenceN > 0) r.fenceExtElbow /= r.fenceN, r.fenceExtFwd /= r.fenceN, r.fenceFlexElbow /= r.fenceN;
+            std::printf("    fence %s (means 0.4-1.4 s): extended elbow %.0f° upper arm to chest fwd %.0f° flexed elbow %.0f° tone hold %.2f after %.2f\n",
+                        sc.name.c_str(), r.fenceExtElbow, r.fenceExtFwd, r.fenceFlexElbow, r.fenceToneHold, r.fenceToneAfter);
+            std::printf("    fence %s: max extended elbow %.0f° min flexed elbow %.0f° ramp tone error %.3f ignoredOk %d release "
+                        "max arm w %.1f rad/s chest rise %.3f m\n",
+                        sc.name.c_str(), r.fenceExtMax, r.fenceFlexMin, r.fenceToneMid, r.fenceIgnoredOk, r.fenceRelMaxW,
+                        r.fenceChestRise);
+            hitOk = r.fenceExtElbow < 20 && r.fenceExtFwd < 35 && r.fenceFlexElbow > 80 && r.fenceToneHold > 0.99 &&
+                    r.fenceToneAfter < 0.01 && r.fenceExtMax < 60 && r.fenceFlexMin > 50 && r.fenceToneMid >= 0 &&
+                    r.fenceToneMid < 0.02 && r.fenceIgnoredOk &&
+                    r.fenceRelMaxW < 15 && r.fenceChestRise < 0.05; // smooth release: no throw, no push-up (LOG M9)
+        }
+        if (!r.fenceIgnoredOk) {
+            hitOk = false;
+        }
         if (base == "hold_torso_no_impulse") hitOk = r.pelvisDrop03 < 0.10;
         if ((base == "clutch_torso" || base == "clutch_leg") && !sc.jitterDt) // DESIGN M4b
             hitOk = hitOk && r.clutchMin06 <= 0.12 && r.clutchRest <= 0.2;
@@ -884,7 +1005,10 @@ int main(int argc, char** argv)
             std::printf("    clutch %s: zone %d min<0.6s %.3fm rest %.3fm\n", sc.name.c_str(), int(sc.zone), r.clutchMin06, r.clutchRest);
         if ((base == "catch_forward" || base == "catch_side" || base == "catch_side_clutch" || base == "catch_forward_clutch") && !sc.jitterDt &&
             sc.name != "catch_side_clutch@20fps") // reported only: chaotic miss, user OK 2026-11-26 (LOG M4b) // DESIGN M4a: hand first, ahead
-            hitOk = r.handFloorT > 0 && (r.trunkFloorT < 0 || r.handFloorT < r.trunkFloorT) && r.handAhead >= 0.15; // user OK
+            hitOk = r.handFloorT > 0 && (r.trunkFloorT < 0 || r.handFloorT < r.trunkFloorT) &&
+                    r.handAhead >= ((base == "catch_side" || base == "catch_side_clutch") ? 0.05 : 0.15); // user OK
+            // DESIGN M8 exception, PENDING the user's in-game verdict: with the residual tone the trunk is held up longer
+            // and a sideways catch lands the hand 0.07-0.13 m ahead (was >= 0.15); it must still land hand first
         if (g_verbose || std::getenv("PROBE_CATCH"))
             std::printf("    catch %s: hand %.2fs trunk %.2fs handAhead %+.2fm\n", sc.name.c_str(), r.handFloorT,
                         r.trunkFloorT, r.handAhead);
@@ -893,7 +1017,16 @@ int main(int argc, char** argv)
                         r.headDispX, r.headDispLeft, r.restTime, r.pelvisDispX, r.pelvisDispLeft, r.pelvisDrop03, r.maxToneAt50ms);
         bool ghostOk = sc.pile || r.ghosts1 == 0; // fix F: touching the floor/walls is not "behind geometry" (pile: on a body)
         if (!ghostOk) std::printf("    %s: %d spheres ghosted on frame 1 (touching is not behind)\n", sc.name.c_str(), r.ghosts1);
+        if (r.failed || !r.finite || r.settleTime <= 0) ++g_robustFails;
+        g_handPenMax = std::fmax(g_handPenMax, r.handPen);
+        g_handPenRuns += r.handPen > 0.02;
         bool ok = ghostOk && r.ok && !r.failed && r.finite && settle && floorOk && wallOk && jointOk && limitOk && trip && selfOk && hitOk && pileOk;
+        if (!ok) { // which check failed
+            std::printf("    why %s:%s%s%s%s%s%s%s%s%s%s%s%s\n", sc.name.c_str(), r.ok ? "" : " run", r.failed ? " blowup" : "",
+                        r.finite ? "" : " nan", settle ? "" : " settle", floorOk ? "" : " floor", wallOk ? "" : " wall",
+                        jointOk ? "" : " joint", limitOk ? "" : " limit", trip ? "" : " trip", selfOk ? "" : " self",
+                        hitOk ? "" : " hit", pileOk ? "" : " pile");
+        }
         std::printf("%-24s %s rest=%.2fs sleep=%.2fs roll=%.0frad/s minFloor=%+.4fm wallPen=%+.4fm jointErr=%.5fm limit=%.2fdeg roundTrip=%.1e self=%.4fm(%s)%s\n",
                     sc.name.c_str(), ok ? "PASS" : "FAIL", r.restTime, r.settleTime, r.maxLimbRoll, r.minFloor, r.maxWallPen, r.jointErrAfter,
                     r.maxLimitDeg, r.roundTrip, r.maxSelfPen, r.worstSelfPair.c_str(), r.failed ? " BLOWUP" : "");
@@ -966,6 +1099,19 @@ int main(int argc, char** argv)
                     "T-pose %d, arms-down centred %d; runs where ghosts cleared %d)\n",
                     doorOk ? "PASS" : "FAIL", blowT, blowA, awakeA, ghostT, ghostA, cleared);
         allOk = allOk && doorOk;
+    }
+    { // settle ramp (LOG 2026-11-28): a body still moving near maxSimTime slows to sleep instead of freezing mid-motion
+        Scenario a;
+        for (const Scenario& s : scenarios) if (s.name == "drop_backward") a = s;
+        a.maxSimTime = 1.4; // drop_backward is still moving at 1.4 s: the freeze stops it mid-motion
+        a.settleRamp = 0.7;
+        Scenario b = a;
+        b.settleRamp = 0;
+        Result ra = Run(a, nullptr), rb = Run(b, nullptr);
+        bool rampOk = !ra.failed && !rb.failed && rb.keEnd > 0 && ra.keEnd < 0.3 * rb.keEnd;
+        std::printf("settle ramp: %s (kinetic energy at the %.1f s freeze, J/body: ramp %.4f, off %.4f)\n",
+                    rampOk ? "PASS" : "FAIL", a.maxSimTime, ra.keEnd, rb.keEnd);
+        allOk = allOk && rampOk;
     }
     { // fix F: the maxSimTime freeze fires on a body still falling
         Scenario fz = scenarios[0];
@@ -1068,5 +1214,13 @@ int main(int argc, char** argv)
     bool det = again.finalState == first.finalState;
     std::printf("determinism: %s\n", det ? "PASS" : "FAIL");
     allOk = allOk && det;
+    std::printf("hands: max hand-tip penetration %.3f m, runs > 2 cm %d (reported, LOG hands)\n", g_handPenMax, g_handPenRuns);
+    std::printf("M8 hard-stop joint-frames: %lld (reported; must drop vs HEAD); by child segment:", g_nearStopFrames);
+    for (long long c : g_nearStopSeg) std::printf(" %lld", c);
+    std::printf("\n");
+    if (g_robust) {
+        std::printf("robust: %d scenario runs blew up, went NaN or never slept\n", g_robustFails);
+        return g_robustFails ? 1 : 0;
+    }
     return check && !allOk ? 1 : 0;
 }

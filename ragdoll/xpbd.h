@@ -117,6 +117,9 @@ struct Joint {
     bool ellipse = false;
     V3 ellipseAxisA, fwdA, outA;
     double ellipseCompliance = 0; // < 0: off (geometry kept for measuring)
+    // DESIGN M8: ball joints: soft end-range zone softMargin (rad) inside the hard swing/twist stops, compliance
+    // softCompliance (< 0 = off). A piecewise-linear stand-in for the exponential passive moment (RESEARCH §10).
+    double softMargin = 0, softCompliance = -1;
     double fwdMax = 0, backMax = 0, outMax = 0, inMax = 0; // rad
     // drive (DESIGN M3a): pull the relative rotation conj(qa)·qb towards driveTarget with stiffness driveStiffness
     // (N·m/rad, compliance = 1/k); 0 = off
@@ -176,10 +179,12 @@ double CapsulePenetration(const std::vector<Body>& bodies, const Capsule& A, con
 void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, const std::vector<ShapePoint>& shapes,
                const std::vector<ContactPlane>& planes, const SolverParams& p, double dt,
                const std::vector<Capsule>& capsules = {}, const std::vector<CapsulePair>& selfPairs = {},
-               const std::vector<StaticCapsule>& obstacles = {});
+               const std::vector<StaticCapsule>& obstacles = {},
+               const std::vector<Capsule>* obstacleCapsules = nullptr); // vs obstacles (default: capsules)
 
 // Diagnostics
-double SoftLimitExcess(const std::vector<Body>& bodies, const Joint& j); // rad past the soft ellipse (0 = inside/none)
+double SoftLimitExcess(const std::vector<Body>& bodies, const Joint& j); // rad past the ellipse or the M8 zone (0 = inside/none)
+double NearStop(const std::vector<Body>& bodies, const Joint& j, double margin); // rad into the band `margin` inside the hard stops
 double JointError(const std::vector<Body>& bodies, const Joint& j); // anchor separation (m)
 double KineticEnergy(const std::vector<Body>& bodies);
 double LimitViolation(const std::vector<Body>& bodies, const Joint& j); // rad beyond the joint's limits (0 = inside)

@@ -2,6 +2,7 @@
 // fills BoneMap with skeleton indices. Pose matrices are bone world matrices (they may carry a uniform scale).
 // Model/bind space convention: +X = character's left, +Y = up, +Z = forward (FINDINGS §4, §8).
 #pragma once
+#include <algorithm>
 #include <vector>
 
 #include "rdmath.h"
@@ -42,6 +43,14 @@ struct RagdollParams {
     bool catchFall = true;   // DESIGN M4a
     double catchTone = 0.5, catchSpread = 0.5; // sweep LOG M4a // reach arm tone; sideways spread of the reach direction
     double clutchTone = 0.35; // DESIGN M4b: arm tone while a hand holds the wound (sweep, LOG M4b)
+    // DESIGN M8: residual muscle tone on every group after the M3a schedule, fading linearly to 0 from 0.8 s to
+    // residualEnd (not on head shots: Cns stays limp). 0 = off
+    double residualTone = 0.05, residualEnd = 3.0; // user 2026-11-28; residualEnd is used as >= 1 s
+    // the forearm capsule extends past the wrist by this fraction of the forearm length: the hand's self-collision
+    // (palm centre ≈ 0.09 m on a 0.26 m forearm; scales with the body; LOG hands). 0 = off
+    double handFrac = 0.30; // 0.35 settled a face-up fence run at 6.1 s (> 6 s limit), LOG hands
+    double softMarginDeg = 10; // DESIGN M8: soft zone inside the shoulders' hard swing/twist stops (LOG M8 sweep)
+    double softZoneK = 50;     // DESIGN M8: its stiffness, N·m/rad at 80 kg (scaled like softLimitK); 0 = off
     double softLimitK = 200; // N·m/rad at 80 kg (scaled (m/80)^(4/3)) of the soft anatomical ellipse; 0 = off (DESIGN M3a-B)
     double maxSpin = 60; // rad/s: |ω| clamp per body per frame instead of failing (user decision, DESIGN §7)
     double blowUpLinear = 50, blowUpAngular = 100; // explosion detection (DESIGN §7; 30 rad/s flagged real head whips)
@@ -49,6 +58,10 @@ struct RagdollParams {
     double hitImpulse = 1.0;                  // m/s Δv on the hit body at severity 1 (DESIGN M3a; harness sweep, LOG)
     // drive stiffness at tone 1 (N·m/rad) per group, for an 80 kg body; scaled by (mass/80)^(4/3)
     double toneK[kGroupCount] = {300, 2000, 300, 300, 3000, 3000};
+    // Settle ramp (LOG 2026-11-28, mitigation): a passive body still moving in the last settleRamp s before maxSimTime
+    // gets extra body damping rising to settleDamping (1/s), so it slows to sleep instead of freezing mid-motion.
+    // Never starts before maxSimTime / 2. 0 = off
+    double settleRamp = 3.0, settleDamping = 10.0;
     double maxSimTime = 8.0;   // s: a ragdoll still moving then freezes in place (never thrashes forever, LOG F)
     double sleepTime = 0.5;                   // s below the threshold before sleeping
     double contactMargin = 0.10;              // m of ray overshoot when collecting planes
@@ -85,9 +98,21 @@ class Ragdoll {
     // clutch: one hand goes to the wound (DESIGN M4b; torso/leg zones only, the caller rolls the chance)
     void SetHit(Zone zone, V3 push, double severity, bool clutch = false);
     int ClutchArm() const { return clutchArm_; } // UpperArmL/R, or -1 for no clutch
+    // DESIGN M9 head-shot tensing ("fencing response"): on a Cns death, arm extendArm (UpperArmL/R) extends forward and
+    // the other flexes, at tone 1 for hold s, then the arm tone goes to 0 over kFenceRelease. Call after SetHit; ignored
+    // unless the zone is Cns.
+    void SetFence(int extendArm, double hold);
+    // s: arm tone 1 → 0 after the hold, smoothstep (flat start and end), holding the arms where they are so gravity lowers them.
+    // 0.3 s dropped a raised arm hard enough to roll a face-up body; steering the arms down threw them (25-57 rad/s)
+    // and pushed face-down bodies up 0.2 m (user 2026-11-28: "throw their arms down", "a pushup", LOG M9)
+    static constexpr double kFenceRelease = 2.0;
+    int FenceArm() const { return fenceArm_; }
+    V3 ChestForward() const; // the character's forward from the chest segment (world, ⟂ the spine)
     double ClutchDist() const;                    // m from the hand to the wound target (-1 without a clutch)
     V3 LeftDir() const; // the body's left, horizontal unit (from the hip joints)
     double Tone(Group g) const; // M3a schedule, with CATCHFALL overriding the arms (DESIGN M4a)
+    double ResidualTone(Group g) const; // DESIGN M8 slow fade (0 on head shots and groups the schedule leaves limp)
+    double DriveTone(Group g) const { return std::max(Tone(g), ResidualTone(g)); } // what the drives use
     int CatchState() const { return catch_; } // 0 off, 1 reaching, 2 brace, 3 releasing, 4 done after a reach
     bool Reached() const { return reachOk_; }  // the arms reached in this fall
     Zone HitZone() const { return zone_; }
@@ -118,6 +143,8 @@ class Ragdoll {
     double MaxLimitViolation(int* worstJoint = nullptr) const; // rad; worstJoint = child segment of the worst joint
     double LowestContactHeight(double floorY) const; // lowest sphere bottom minus floorY (negative = penetrating)
     double MaxSelfPenetration(int* worstPair = nullptr) const; // m over the enabled self-collision pairs
+    // joints within margin (rad) of a hard stop (DESIGN M8 metric); perSeg[child segment] += 1 for each
+    int JointsNearStop(double margin, long long* perSeg = nullptr) const;
     double MaxSoftLimitExcess(int* worstSeg = nullptr) const;  // rad past the anatomical ellipse (hips, spine, neck)
     const std::vector<Capsule>& Capsules() const { return capsules_; }
     const std::vector<CapsulePair>& SelfPairs() const { return selfPairs_; }
@@ -142,6 +169,7 @@ class Ragdoll {
     std::vector<Joint> joints_;
     std::vector<ShapePoint> shapes_;
     std::vector<Capsule> capsules_;      // one per segment, index = Seg
+    std::vector<Capsule> selfCaps_;      // capsules_ with the hands added to the forearms: self-collision only (LOG hands)
     std::vector<CapsulePair> selfPairs_; // enabled self-collision pairs (DESIGN M2b)
     std::vector<ContactPlane> planes_;
     std::vector<Driven> driven_;
@@ -168,6 +196,10 @@ class Ragdoll {
     double catchT0_ = 0, releaseFrom_ = 0;
     V3 chestFwdLocal_;
     V3 fallDir_; // latched horizontal fall direction once reaching
+    // FENCE (DESIGN M9)
+    void UpdateFence();
+    int fenceArm_ = -1;
+    double fenceHold_ = 0;
     // CLUTCH (DESIGN M4b)
     void UpdateClutch();
     bool ArmCatches(Seg upperArm) const { return upperArm != clutchArm_; }

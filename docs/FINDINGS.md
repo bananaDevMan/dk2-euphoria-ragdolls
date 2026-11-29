@@ -438,6 +438,11 @@ All VERIFIED:
 ## 12. Runtime facts from the M1 in-game test (2026-11-25, dk2ml.log, 1 mission + restart, 11 hits, 8 deaths)
 - **Units are metres; up is +Y; the floor is at y = 0 in that map.** VERIFIED: standing pelvis height 0.87 m (idle_low
   stance), and the floor ray down from the pelvis hits at exactly the pelvis height (floorY = 0.000).
+- **A human's entity origin is at floor level (origin.y = floor).** VERIFIED 2026-11-28 (game v113): 66 deaths on flat
+  floors, originY 0.000 = the pelvis ray's floor hit on every one. Used as the ragdoll floor (LOG "floating at bed").
+- **The game turns a corpse entity in the 1-2 frames after Die** (toward its death facing; Die itself doesn't).
+  VERIFIED 2026-11-28: 107 deaths, yaw unchanged by Die, then 22-225° by the ragdoll start; bones relative to the
+  entity unchanged within ±7° (LOG "snap at death").
 - **The client collision world contains walls.** VERIFIED: forward rays from corpses hit at 0.5–2.6 m (6 of 8);
   2 missed (open space).
 - **Die: m_health already holds the new value, and the death clip is already set.** VERIFIED: hp = -28.0 or 0.0, and
@@ -883,3 +888,71 @@ Risks: all offsets are build 20072026; the interpolation gate reads unnamed Game
 (@1071264 + k·136) and a file-static bool. The vtbl+0x98 = setGlobalPose identification is from the PhysX 4 vtable
 order (HYPOTHESIS, but its args (pose, true) match). EquipmentPickup vs BasicEntity for dropped weapons is
 unconfirmed.
+
+## v113: game update 112 -> 113 (re-analyst, 2026-11-28, exe/pdb dated 2026-11-28 17:24, PDB GUID CD947A94-44D3-41E7-A687-C031C50B70A4 age 3)
+Evidence: `llvm-pdbutil dump --publics` -> `re/publics_v113.txt`; `dump --types` -> `re/types_v113.txt`;
+`dump --ids` -> `re/ids_v113.txt`; `dump --symbols --modi=892` (Human_Client.obj) -> `re/sym_hc_v113.txt`;
+`tools/symtest.sh build/dk2_euphoria.dll` and `tools/symtest.sh --type <T>`; `llvm-objdump -d` of the v113 exe.
+VAs below are v113 image VAs (base 0x140000000, .text at 0x140001000).
+
+**Cause: inlining, not renames, not dbghelp (VERIFIED).**
+- `Human_Client` (sizeof 4288, TPI 0x18116) still declares `Die` (type 0x17D3D, `void()`, private) and
+  `AddHurtAnimation` (type 0x18096, returns `KHM::sRunningAnimation*`, 1 arg, private). Signatures unchanged.
+- Neither has a public symbol nor an `S_GPROC32` in Human_Client.obj. Both exist only as `S_INLINESITE`:
+  - `inlinee = 0xAA95 (Die)` inside `Human_Client::Net_SerializeStateRead` (S_GPROC32 0001:725200 = 0x1400B20D0,
+    6453 bytes). Inline body starts at +0xCB4 (0x1400B2D84).
+  - `inlinee = 0xAA69 (AddHurtAnimation)` inside `Human_Client::TakeDamage` (0001:746640 = 0x1400B7490).
+  - Same for `UpdateLaserLight` (`inlinee = 0xABE5`, inside `Human_Client::Update`).
+- It is systematic: excluding string/float literals, 790 publics vanished and 704 appeared between the v112 and v113
+  PDBs (14 of the vanished are Human_Client methods, e.g. Die, AddHurtAnimation, UpdateLaserLight, UpdateAimDirection,
+  UpdateBurningFX, UpdateFOV, UpdateTecTorchFX, WasFootPlanted, ShowPartiallyVisibleHintFX). `ImGui::SeparatorEx`,
+  `ImGui::ButtonEx` and `Entity_Client::SetRedGhostEffect` still have LF_FUNC_ID / LF_MFUNC_ID records in the IPI
+  (0x92E2, 0x92C5, 0x9083) but no public: same pattern (HYPOTHESIS for those three, inline sites not located).
+- New in v113 (not ours): `Human_Client::SetSecondaryAnimation(const char*, int)` -> sRunningAnimation*, real function
+  at 0001:743280. Not called by the inlined hurt code.
+
+**Plugin names (VERIFIED, symtest dry run, "game version: 113").** Every Fn/Global/Field in plugin/Plugin.cpp resolves
+except `Human_Client::Die` (required) and `Human_Client::AddHurtAnimation` (optional). Decorated names of
+`Human_Client::Update`, `Human_Client::TakeDamage`, `KHM::CAnimationManager::UpdateTransforms`,
+`CollisionWorld::RaycastClosestHit`, `g_pGameClient`, `Human_Client::typeList`, `KHM::sSkeletonNode::dummyRoot` are
+byte-identical to v112.
+
+**Layouts (VERIFIED, symtest --type).** Unchanged vs §1: Entity_Common (240; m_health @40, m_collisionEntityIndex
+@44, m_origin @108, m_left @120, m_up @132, m_forward @144, m_scale @156), Entity_Client (464; m_pAnimManager @376,
+m_bHiddenInFOW @400), Human_Client (4288; m_isCrouched @816, linkType @464, m_pDamageFX @3896), LinkedList (head @0,
+next @8, owner @24), sSkeleton (16936, all fields), sSkeletonNode (168; matLocal @0, matGlobal @48, sNodeName @96,
+pParent @160), StaticString<48> (m_szString @0, m_hash @48), List<T> (m_size @0, m_list @8, m_elements @16),
+CAnimationManager (m_lRunningAnimations @27712), HashedString (m_pString @0), Entity_Common::Damage (104, all fields
+as §1), Equipment_Template (type @32, name HashedString @40), GameCommon (m_gameTime @8).
+
+**CHANGED: `KHM::sRunningAnimation` 88 -> 128 bytes (VERIFIED).**
+- `name` is now `StaticString<48>` @0 (52 bytes, chars inline), was `HashedString` @0.
+- pAnim @56, pMask @64, invertMask @72, ik @76, event @84, clipTime @88, clipEndTime @92, clipFrameDuration @96,
+  firstClipFrame @100, numClipFrames @104, fWeight @108, fSpeed @112, bLoop @116, bPaused @117, bCompleted @118,
+  bInPlace @119, bAdditive @120, bInterpolateFrames @121.
+- Cross-check in code: the inlined hurt code in TakeDamage writes clipTime `0x58(%rdi)`, reads clipEndTime `0x5c`,
+  clipFrameDuration `0x60`, numClipFrames `0x68`, fSpeed `0x70`, writes fWeight `0x6c` = 0.3, tests bCompleted
+  `0x76`.
+- Consequence: reading `HashedString::m_pString` at `ra + RA_name` (Plugin.cpp PrimaryAnimName) now treats the
+  first 8 name chars as a pointer. Must read `ra + RA_name + SS_str` as an inline char array instead (as NodeName does).
+  Offsets resolve by name so clipTime/clipEndTime/fSpeed fields keep working.
+
+**Die replacement (VERIFIED code, HYPOTHESIS for timing equivalence).**
+- Condition before the inlined Die (0x1400B2D4B..0x1400B2D84): `new = this->m_health (+0x28)`, `old` = health before
+  the read; Die runs when `new != old && new <= 0 && (old > 0 || old == -10000.0f)` (constant 0xc61c4000 at
+  0x14078FA70). Same rule as §2.
+- `OnNewStateReceived` is called at 0x1400B2782, before the Die body, as in v112.
+- Hook point: `Human_Client::Net_SerializeStateRead` (`?Net_SerializeStateRead@Human_Client@@UEAAXAEBVBitPacker@@@Z`,
+  virtual, unique public). Pre: save m_health. Post: apply the rule above. Client-side and read-only, but it is the
+  network state reader: observe only, never change args or skip the original (NETWORK-RELATED, flag).
+- Difference from the old DiePre: the post-hook runs after the Die body (collision flags changed, FX/sounds stopped,
+  inventory dropped, m_targetDeathOrientation set). HYPOTHESIS: nothing else in Net_SerializeStateRead after the Die
+  inline matters to us.
+
+**AddHurtAnimation replacement (VERIFIED code).** The inlined body: `CAnimationManager::GetAnimation(sAnimationInfo
+const*)` (call at 0x1400B78B4, the only call to it in TakeDamage) -> if already in m_lRunningAnimations and
+!bCompleted, nothing; otherwise reset clipTime (random frame), fWeight = 0.3, and append to m_lRunningAnimations.
+- Simplest replacement: TakeDamage post-hook, scan m_lRunningAnimations for the hurt clip (names `hurt_forward`,
+  `hurt_back`, `hurt_left`, `hurt_right` exist as literals; HYPOTHESIS that those are the clip names).
+- Hooking `KHM::CAnimationManager::GetAnimation` is possible (public, unchanged decorated name) but it is shared by all
+  animation code; filtering by return address would be build-specific. Not recommended.

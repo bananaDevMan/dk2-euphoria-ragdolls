@@ -129,8 +129,27 @@ Viol Violations(const Joint& j, Q qa, Q qb)
     return v;
 }
 
+// The joint with every hard stop moved `margin` inwards (DESIGN M8 soft zone)
+Joint Shrunk(const Joint& j, double margin)
+{
+    Joint s = j;
+    s.hingeMax -= margin; // flexion end only (metric): a straight elbow or knee is a normal lock
+    s.swingMax = std::max(s.swingMax - margin, 0.0);
+    s.twistMin += margin;
+    s.twistMax -= margin;
+    return s;
+}
+
+double MaxViol(const Joint& j, Q qa, Q qb)
+{
+    Viol v = Violations(j, qa, qb);
+    return std::max({v.hinge, v.swing, v.twist});
+}
+
 void SolveJoint(std::vector<Body>& bodies, const Joint& j, double h, double maxLimitSpeed)
 {
+    const bool soft = j.softMargin > 0 && j.softCompliance >= 0; // DESIGN M8: soft zone before each hard stop
+    const Joint sj = soft ? Shrunk(j, j.softMargin) : j;
     Body* A = &bodies[j.a];
     Body* B = &bodies[j.b];
     // SS eq. 10 for limits (LOG A2a): a violation present at the substep start shrinks at most maxLimitSpeed·h
@@ -168,17 +187,31 @@ void SolveJoint(std::vector<Body>& bodies, const Joint& j, double h, double maxL
             swingN = Cross(a1, a2);
         }
         if (Len(swingN) > 1e-9) { // aligned: no swing correction needed (RESEARCH §9.7)
-            LimitAngle(A, B, Norm(swingN), a1, a2, 0, j.swingMax, j.limitCompliance, h, allow.swing);
+            if (soft) {
+                LimitAngle(A, B, Norm(swingN), a1, a2, 0, sj.swingMax, j.softCompliance, h);
+                a1 = Rotate(A->q, j.axisA);
+                a2 = Rotate(B->q, j.axisB);
+                swingN = Cross(a1, a2);
+            }
+            if (Len(swingN) > 1e-9) {
+                LimitAngle(A, B, Norm(swingN), a1, a2, 0, j.swingMax, j.limitCompliance, h, allow.swing);
+            }
         }
-        a1 = Rotate(A->q, j.axisA);
-        a2 = Rotate(B->q, j.axisB);
-        V3 n = a1 + a2;
-        if (Len(n) > 1e-9) { // eq. 22-24
-            n = Norm(n);
-            V3 b1 = Rotate(A->q, j.refA), b2 = Rotate(B->q, j.refB);
-            V3 n1 = Norm(b1 - n * Dot(n, b1)), n2 = Norm(b2 - n * Dot(n, b2));
-            if (Len(n1) > 0.5 && Len(n2) > 0.5) {
-                LimitAngle(A, B, n, n1, n2, j.twistMin, j.twistMax, j.limitCompliance, h, allow.twist);
+        for (int pass = soft ? 0 : 1; pass < 2; ++pass) { // eq. 22-24; pass 0 = the soft twist zone
+            a1 = Rotate(A->q, j.axisA);
+            a2 = Rotate(B->q, j.axisB);
+            V3 n = a1 + a2;
+            if (Len(n) > 1e-9) {
+                n = Norm(n);
+                V3 b1 = Rotate(A->q, j.refA), b2 = Rotate(B->q, j.refB);
+                V3 n1 = Norm(b1 - n * Dot(n, b1)), n2 = Norm(b2 - n * Dot(n, b2));
+                if (Len(n1) > 0.5 && Len(n2) > 0.5) {
+                    if (pass == 0) {
+                        LimitAngle(A, B, n, n1, n2, sj.twistMin, sj.twistMax, j.softCompliance, h);
+                    } else {
+                        LimitAngle(A, B, n, n1, n2, j.twistMin, j.twistMax, j.limitCompliance, h, allow.twist);
+                    }
+                }
             }
         }
     }
@@ -333,7 +366,7 @@ void ApplyVelocityImpulse(Body& b, V3 r, V3 dv)
 void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, const std::vector<ShapePoint>& shapes,
                const std::vector<ContactPlane>& planes, const SolverParams& p, double dt,
                const std::vector<Capsule>& capsules, const std::vector<CapsulePair>& selfPairs,
-               const std::vector<StaticCapsule>& obstacles)
+               const std::vector<StaticCapsule>& obstacles, const std::vector<Capsule>* obstacleCapsules)
 {
     if (dt <= 0 || p.substepDt <= 0 || p.maxSubsteps <= 0) {
         return;
@@ -360,7 +393,7 @@ void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, cons
         }
         contacts.clear();
         SolveSelf(bodies, capsules, selfPairs, p, h); // before the planes: the floor has the last word (LOG M2b)
-        SolveObstacles(bodies, capsules, obstacles, p, h);
+        SolveObstacles(bodies, obstacleCapsules ? *obstacleCapsules : capsules, obstacles, p, h);
         SolveContacts(bodies, shapes, planes, p, h, contacts);
         for (Body& b : bodies) { // velocity update
             if (b.invMass <= 0) {
@@ -395,6 +428,8 @@ void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, cons
             double ks = j.driveStiffness;
             if (j.ellipse && j.ellipseCompliance > 0 && SoftLimitExcess(bodies, j) > 0) {
                 ks += 1.0 / j.ellipseCompliance; // the soft limit is a spring too: damp it while it acts (LOG M3a-B)
+            } else if (j.softMargin > 0 && j.softCompliance > 0 && SoftLimitExcess(bodies, j) > 0) {
+                ks += 1.0 / j.softCompliance; // DESIGN M8 zone, same reason
             }
             if (ks > 0) { // PD drive damping: 2ζ·ω_n with ω_n = √(k·w) (LOG M3a)
                 V3 rel = B.omega - A.omega;
@@ -471,10 +506,15 @@ double JointError(const std::vector<Body>& bodies, const Joint& j)
     return Len(bodies[j.a].WorldPoint(j.ra) - bodies[j.b].WorldPoint(j.rb));
 }
 
+double NearStop(const std::vector<Body>& bodies, const Joint& j, double margin)
+{
+    return MaxViol(Shrunk(j, margin), bodies[j.a].q, bodies[j.b].q);
+}
+
 double SoftLimitExcess(const std::vector<Body>& bodies, const Joint& j)
 {
     if (!j.ellipse) {
-        return 0;
+        return j.softMargin > 0 && j.softCompliance >= 0 ? NearStop(bodies, j, j.softMargin) : 0;
     }
     const Body& A = bodies[j.a];
     double th, lim = EllipseLimit(j, A.q, Rotate(A.q, j.ellipseAxisA), Rotate(bodies[j.b].q, j.axisB), &th);

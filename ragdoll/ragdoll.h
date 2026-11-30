@@ -55,6 +55,7 @@ struct RagdollParams {
     double handFrac = 0.30; // 0.35 settled a face-up fence run at 6.1 s (> 6 s limit), LOG hands
     double softMarginDeg = 10; // DESIGN M8: soft zone inside the shoulders' hard swing/twist stops (LOG M8 sweep)
     double softZoneK = 50;     // DESIGN M8: its stiffness, N·m/rad at 80 kg (scaled like softLimitK); 0 = off
+    double neutralK = 3; // DESIGN M13: N·m/rad at 80 kg, passive pull of the arms towards a relaxed pose; 0 = off (LOG sweep)
     double softLimitK = 200; // N·m/rad at 80 kg (scaled (m/80)^(4/3)) of the soft anatomical ellipse; 0 = off (DESIGN M3a-B)
     double maxSpin = 60; // rad/s: |ω| clamp per body per frame instead of failing (user decision, DESIGN §7)
     double blowUpLinear = 50, blowUpAngular = 100; // explosion detection (DESIGN §7; 30 rad/s flagged real head whips)
@@ -101,7 +102,9 @@ class Ragdoll {
     // Death reaction (M3a): call once right after Init. push = unit horizontal shooter → target, severity 0..1.
     // clutch: one hand goes to the wound (DESIGN M4b; torso/leg zones only, the caller rolls the chance)
     void SetHit(Zone zone, V3 push, double severity, bool clutch = false);
-    void AddVelocity(V3 v); // every body (DESIGN M11 blast); call right after Init/SetHit
+    // DESIGN M11/M12 blast: COM velocity v, shaped (legs lag, upper body ahead) plus arm/thigh spin; u: 4 uniforms in
+    // [0,1) for the per-limb spin (arms L/R, thighs L/R). Call right after Init/SetHit
+    void AddBlast(V3 v, const double u[4]);
     int ClutchArm() const { return clutchArm_; } // UpperArmL/R, or -1 for no clutch
     // DESIGN M9 head-shot tensing ("fencing response"): on a Cns death, arm extendArm (UpperArmL/R) extends forward and
     // the other flexes, at tone 1 for hold s, then the arm tone goes to 0 over kFenceRelease. Call after SetHit; ignored
@@ -153,6 +156,7 @@ class Ragdoll {
     const std::vector<Capsule>& Capsules() const { return capsules_; }
     const std::vector<CapsulePair>& SelfPairs() const { return selfPairs_; }
     const std::vector<Body>& Bodies() const { return bodies_; }
+    const std::vector<Joint>& Joints() const { return joints_; }
     const std::vector<ContactPlane>& Planes() const { return planes_; }
     const std::vector<ShapePoint>& Shapes() const { return shapes_; }
 
@@ -202,6 +206,7 @@ class Ragdoll {
     V3 fallDir_; // latched horizontal fall direction once reaching
     // FENCE (DESIGN M9)
     void UpdateFence();
+    bool NeutralTarget(Joint& j) const; // DESIGN M13
     int fenceArm_ = -1;
     double fenceHold_ = 0;
     // CLUTCH (DESIGN M4b)

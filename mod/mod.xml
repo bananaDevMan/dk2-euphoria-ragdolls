@@ -3,7 +3,7 @@
 	description="Physics-driven, Euphoria-style deaths and hit reactions. Bodies fall with weight and momentum, catch their fall, clutch wounds, collapse limp on head shots, stagger under fire, stumble when flashed, get thrown by explosions, and land on dropped weapons and debris. Cosmetic and client-side only: hits, AI and gameplay are unchanged. Every behaviour can be switched off or tuned in the Modloader settings. Requires the Door Kickers 2 Modloader (dk2ml)."
 	author="bananaDevMan"
 	tags="Other"
-	changeNotes="v1.2: shield troopers no longer stagger on bullets their shield stopped, so the shield stays up; explosion kills are pushed away from the blast (a short shove for frags, harder for rockets, suicide vests and breaching charges), with a new &quot;Explosion force&quot; slider (0 = just collapse); smaller DLL and internal cleanup. Works with game version 113."
+	changeNotes="v1.3: weapon scopes, suppressors and helmet night vision now stay attached while troopers and enemies stagger or fall; head-shot arm tensing is rarer (default 0.15, was 0.5; existing installs keep their saved value: press Reset to defaults or set Head-shot tensing chance to 0.15); explosion kills throw the arms back while the legs trail, each limb a little differently; dead arms drift to a relaxed pose instead of resting over the head (new &quot;Relaxed arm pull&quot; slider, 0 = off); heads slide off furniture edges instead of catching and whipping round. Works with game version 113."
 	languageMod=""
 	gameVersion="113"
 />

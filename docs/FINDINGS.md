@@ -1062,3 +1062,31 @@ Falloff below: "d" = 3D distance from the blast origin to the target's m_origin 
 - **Risks.** Every VA here is for v113. Damage::Net_Serialize*, DoBackblast, FireProjectile and CreateProjectile (at
   the launcher and vest sites) are inlined, so don't hook them. Read the fields by name (offsets may move between
   builds). The 0..100 force clamp and the BULLET/0 backblast mean you can't tell "no force info" apart from "far away".
+
+## Nested attachments: scopes, suppressors, NVGs (re-analyst, 2026-11-30, build v113)
+Evidence: `python3 re/v113/xref.py dis|callers ...` on the v113 .text cache. VAs are v113.
+- **UpdateTransforms(-1) attachment loop (VERIFIED, 0x14023301a..0x14023305c):** `for i in 0..lAttachments.m_elements:
+  att[i].matGlobal = att[i].pParent->matGlobal · att[i].matLocal`. List order, single pass, no parent check.
+- **Parents can be other attachments (VERIFIED):**
+  - `sSkeleton::AddAttachment(sModelDefinition*, int parentId)` (0x14022fb10) appends *every* node of the model
+    (defs at model+0x90, stride 0xb8, count +0x88, plus root def at +0x80). New ids are `numNodes + listIndex`.
+    The int parent index at node+0x98 is remapped. Model root (def parent -1) gets `parentId`; inner nodes get
+    their model parent's new id (@0x14022fd6e..0x14022fdb3). Nodes are only placed after their parent
+    (@0x14022fc83 repeat pass), so within a model, parents come first in the list.
+  - Then pParent (node+0xa0) is rebuilt for all entries (@0x14022fdd3). Id < numNodes gives `sk+8+id*0xa8`, else
+    `lAttachments[id-numNodes]`; out of range gives `sSkeletonNode::dummyRoot`.
+  - `Entity_Client::AddAttachmentToSkeleton(roIdx, sk)` (0x1400a2d10) picks the parent with `sSkeleton::GetNodeByName`.
+    That searches lAttachments first, then nodes (0x1400a23bc). It stores the id in sRenderObject.attachToNode
+    (+0xa8), then tail-calls AddAttachment. Callers: `Human_Client::SetInventory` and
+    `Entity_Client::RefreshSkeletonAttachments`. `SetInventory` and `PutEquipmentInHand` also call AddAttachment
+    directly. So an accessory/NVG model can hang off a node of the weapon/helmet model. HYPOTHESIS that scope→weapon
+    node and NVG→helmet node is the actual data, but it matches the symptom.
+  - `sSkeleton::ChangeParentForNode` (0x14022fa30; PutEquipmentBack, Human_Client::Init, Net_ReceiveEvent) accepts
+    any id, attachments included. It does not reorder the list.
+- **Render (VERIFIED):** the inlined UpdateRenderData in `Entity_Client::Update` (0x1400a5af3..0x1400a5b3f) runs after
+  UpdateTransforms. It does `ro.tr(+0x38) = ro.tr · node.matGlobal`, with node = nodes[id] if id < numNodes, else
+  lAttachments[id-numNodes]. Accessories have no separate skeleton or anim manager. They are just deeper
+  lAttachments entries.
+- **Fix:** in the UpdateTransforms(-1) post hook, redo the loop exactly like the game: list order, for any pParent that
+  lies in the nodes array, inside lAttachments (index < a, so it's already updated this pass), or equals dummyRoot.
+  Skip anything else. No new hook is needed.

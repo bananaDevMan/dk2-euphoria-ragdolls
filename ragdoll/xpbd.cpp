@@ -264,7 +264,7 @@ void SolveContacts(std::vector<Body>& bodies, const std::vector<ShapePoint>& sha
             if (lt > 1e-12) {
                 V3 rr = Rotate(b.q, lp);
                 double w = GenInvMass(b, rr, dpt * (1.0 / lt));
-                if (w > 0 && lt / w < p.staticFriction * lambdaN) {
+                if (w > 0 && lt / w < p.staticFriction * s.friction * lambdaN) {
                     ApplyPositional(&b, rr, nullptr, {}, -dpt, 0, h);
                 }
             }
@@ -363,6 +363,11 @@ void ApplyVelocityImpulse(Body& b, V3 r, V3 dv)
 
 } // namespace
 
+double HingeAngle(const Joint& j, Q qa, Q qb)
+{
+    return SignedAngle(Rotate(qa, j.axisA), Rotate(qa, j.refA), Rotate(qb, j.refB));
+}
+
 void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, const std::vector<ShapePoint>& shapes,
                const std::vector<ContactPlane>& planes, const SolverParams& p, double dt,
                const std::vector<Capsule>& capsules, const std::vector<CapsulePair>& selfPairs,
@@ -425,7 +430,7 @@ void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, cons
             Body& A = bodies[j.a];
             Body& B = bodies[j.b];
             double k = kj;
-            double ks = j.driveStiffness;
+            double ks = j.driveDamped ? j.driveStiffness : 0; // DESIGN M13: the neutral spring has no PD damping
             if (j.ellipse && j.ellipseCompliance > 0 && SoftLimitExcess(bodies, j) > 0) {
                 ks += 1.0 / j.ellipseCompliance; // the soft limit is a spring too: damp it while it acts (LOG M3a-B)
             } else if (j.softMargin > 0 && j.softCompliance > 0 && SoftLimitExcess(bodies, j) > 0) {

@@ -12,15 +12,18 @@ gameplay are exactly the same as in the unmodded game. Only how bodies move chan
 - **Flinch and stagger:** living humans jolt away from hits. Sustained fire walks them backwards a few steps. Their real
   position and aim don't change. Bullets stopped by a shield don't stagger, so the shield stays up.
 - **Explosions:** blast kills are pushed away from the explosion. Frags give a short shove; rockets, suicide vests and
-  breaching charges throw harder. Strength follows the game's own blast force and distance.
+  breaching charges throw harder. Strength follows the game's own blast force and distance. Arms fly back and legs
+  trail, each limb a little differently.
 - **Stunned:** flashbangs and frags make humans stagger around dazed, shield their eyes and flail, or duck, for exactly
   as long as the game's own stun.
 - **Muscle tone:** limbs keep a little tone for a few seconds after death, and shoulders stiffen near their limits
-  instead of stopping dead.
-- **Head-shot tensing:** some head shots stiffen the arms for 1-3 s (one out, one bent) before the body goes limp, as
+  instead of stopping dead. Dead arms drift gently towards a relaxed pose (shoulders forward, elbows bent) instead of
+  resting over the head.
+- **Head-shot tensing:** a few head shots stiffen the arms for 1-3 s (one out, one bent) before the body goes limp, as
   seen after head impacts.
 - **Collisions:** bodies collide with walls, furniture and each other (hands included), and with dropped weapons and
-  debris.
+  debris. Heads slide off furniture edges instead of catching. Weapon scopes, suppressors and helmet night vision
+  stay attached while bodies stagger and fall.
 
 ## Requirements
 - The Door Kickers 2 Modloader (dk2ml). Install it first; see its README.
@@ -36,7 +39,8 @@ Esc menu → Modloader settings → **Euphoria Ragdolls**. Changes apply to the 
 - **Hit push:** how hard a killing bullet pushes the hit body part. 1 = realistic (scaled by the weapon).
 - **Zone weights:** for kills that aren't critical hits, how often bodies drop limp, crumple or buckle at the legs.
 - **Joint realism:** keeps hips, spine and neck within human ranges. 200 = tested default.
-- **Muscle tone after death, Muscle fade time, Shoulder resistance:** how much the limbs resist after death.
+- **Muscle tone after death, Muscle fade time, Shoulder resistance, Relaxed arm pull:** how much the limbs resist after
+  death, and how strongly dead arms drift to a relaxed pose (0 = off).
 - **Head-shot tensing chance, Clutch wound chance, Flinch strength, Stun duck chance.**
 - **Explosion force:** how hard blasts push the bodies they kill. 1 = default, 0 = bodies just collapse.
 - **Verbose log:** writes every hit and death to `dk2ml.log`. Turn it on when reporting a bug.

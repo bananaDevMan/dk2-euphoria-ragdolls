@@ -199,7 +199,7 @@ struct Scenario {
     double fenceHold = 1.5;
     double maxSimTime = -1; // < 0: default (fix F freeze)
     double settleRamp = -1; // < 0: default (settle ramp check)
-    V3 blast{};             // DESIGN M11: rag.AddVelocity(blast) at the start (BlastVelocity values)
+    V3 blast{};             // DESIGN M11: rag.AddBlast(blast) at the start (BlastVelocity values)
     bool pile = false;      // DESIGN M2c: first run a body (yaw 0) to rest, then drop this one onto its capsules
 };
 
@@ -232,6 +232,7 @@ struct Result {
     double maxSelfPen = 0;
     int spinClamps = 0;
     double clutchMin06 = 1e9, clutchRest = -1; // DESIGN M4b: hand-to-wound distance, min before 0.6 s / at the end
+    int armsUp = 0; // DESIGN M13: upper arms pointing up the spine at rest (elbow beyond the shoulder, "arms over head")
     double softExcessRest = 0; // deg past the anatomical ellipse at the end (DESIGN M3a-B)
     int softSeg = -1;
     std::string failWhy;
@@ -249,6 +250,10 @@ double g_handPenMax = 0; int g_handPenRuns = 0; // LOG hands: hand-tip penetrati
 long long g_nearStopFrames = 0, g_nearStopSeg[rd::kSegCount] = {}; // DESIGN M8: joint-frames within 2° of a hard stop
 
 // Probe for DESIGN M5 advanced settings: RD_ADV="key=value" sets one plugin [advanced] key on every ragdoll.
+int g_armsUp = 0, g_arms = 0, g_sleepN = 0; // DESIGN M13 report
+double g_stepUs = 0; long long g_steps = 0; // DESIGN M14 cost
+double g_sleepSum = 0, g_elbowSum = 0, g_kneeSum = 0;
+
 void ApplyAdvEnv(RagdollParams& p)
 {
     const char* e = std::getenv("RD_ADV"); // "k=v" or "k=v,k=v"
@@ -272,6 +277,7 @@ void ApplyAdvEnv(RagdollParams& p)
     else if (k == "softZoneK") p.softZoneK = v;
     else if (k == "settleRamp") p.settleRamp = v;
     else if (k == "handFrac") p.handFrac = v;
+    else if (k == "neutralK") p.neutralK = v;
     else if (k == "residualTone") p.residualTone = v;
     else if (k == "residualEnd") p.residualEnd = v;
     else if (k == "jointDamping") p.solver.jointAngularDamping = v;
@@ -355,7 +361,8 @@ Result Run(const Scenario& sc, const char* csvDir)
     }
     const V3 pelvis0 = rag.Bodies()[Pelvis].x, head0 = rag.Bodies()[Head].x, left0 = rag.LeftDir();
     if (Len(sc.blast) > 0) {
-        rag.AddVelocity(sc.blast);
+        const double u[4] = {0.2, 0.9, 0.5, 0.7}; // DESIGN M12: fixed per-limb spin factors (deterministic)
+        rag.AddBlast(sc.blast, u);
     }
     if (sc.zone != Zone::None) {
         bool leg = sc.zone == Zone::LegL || sc.zone == Zone::LegR;
@@ -598,6 +605,13 @@ Result Run(const Scenario& sc, const char* csvDir)
     r.pelvisDispLeft = Dot(disp, left0);
     V3 hd = rag.Bodies()[Head].x - head0;
     r.headDispX = hd.x;
+    { // DESIGN M13 end pose: upper arm (shoulder → elbow, via COMs) along the spine (pelvis → chest)
+        const auto& B = rag.Bodies();
+        V3 up = Norm(B[Chest].x - B[Pelvis].x);
+        for (Seg ua : {UpperArmL, UpperArmR}) r.armsUp += Dot(Norm(B[ua + 1].x - B[ua].x), up) > 0.5;
+        auto ang = [&](Seg s) { const Joint& j = rag.Joints()[s - 1]; return HingeAngle(j, B[j.a].q, B[j.b].q) * 57.2958; };
+        g_elbowSum += ang(ForearmL) + ang(ForearmR), g_kneeSum += ang(CalfL) + ang(CalfR);
+    }
     r.headDispLeft = Dot(hd, left0);
     if (r.failed && std::getenv("RD_ADV")) std::printf("ADV-BLOWUP %s: %s\n", sc.name.c_str(), r.failWhy.c_str());
     return r;
@@ -673,6 +687,65 @@ RifleStats RunRifle(bool invisible, bool verbose)
                     }
                 }
     return r;
+}
+
+// DESIGN M13 review: a reused Ragdoll (Init twice, as the plugin's shadow slots do) behaves like a fresh one
+bool CheckReuse()
+{
+    const int n = int(std::size(kBones));
+    std::vector<Mat34> bind(n), tilt(n);
+    for (int i = 0; i < n; ++i) bind[i] = Translate(kBones[i].pos), tilt[i] = Mul(RotationAxisAngle({1, 0, 0}, 0.3f), bind[i]);
+    RagdollParams params;
+    PlanesWorld world;
+    world.planes = {{{0, 1, 0}, 0.0}};
+    auto run = [&](Ragdoll& r, const std::vector<Mat34>& pose) {
+        if (!r.Init(MakeMap(), n, bind.data(), pose.data(), pose.data(), 1.0 / 60, 0.0, params)) return false;
+        r.SetHit(Zone::Torso, {1, 0, 0}, 0.5, false);
+        for (int f = 0; f < 120; ++f) r.Step(1.0 / 60, &world);
+        return true;
+    };
+    Ragdoll reused, fresh;
+    bool ok = run(reused, tilt) && run(reused, bind) && run(fresh, bind);
+    double d = 0;
+    for (int s = 0; ok && s < kSegCount; ++s) d = std::fmax(d, Len(reused.Bodies()[s].x - fresh.Bodies()[s].x));
+    ok = ok && d < 1e-9;
+    std::printf("M13 reuse check: %s (max body difference %.2e m)\n", ok ? "PASS" : "FAIL", d);
+    return ok;
+}
+
+// DESIGN M12 unit check: AddBlast keeps the COM velocity, legs lag, arm/thigh spin signs, randomness, overhead uniform
+bool CheckAddBlast()
+{
+    const int n = int(std::size(kBones));
+    auto make = [&](Ragdoll& rag) {
+        std::vector<Mat34> bind(n);
+        for (int i = 0; i < n; ++i) bind[i] = Translate(kBones[i].pos);
+        RagdollParams params;
+        return rag.Init(MakeMap(), n, bind.data(), bind.data(), bind.data(), 1.0 / 60, 0.0, params);
+    };
+    auto com = [](const Ragdoll& r) {
+        V3 p{};
+        double m = 0;
+        for (const Body& b : r.Bodies()) if (b.invMass > 0) p += b.v * (1 / b.invMass), m += 1 / b.invMass;
+        return p * (1 / m);
+    };
+    Ragdoll a, b, c, z;
+    if (!make(a) || !make(b) || !make(c) || !make(z)) return false;
+    const V3 v0a = com(a);
+    const double u1[4] = {0, 0.3, 0.6, 1}, u2[4] = {1, 0.7, 0.4, 0};
+    const V3 v{3, 1, 0};
+    a.AddBlast(v, u1), b.AddBlast(v, u2), c.AddBlast({0, 2, 0}, u1), z.AddBlast({}, u1);
+    const auto& A = a.Bodies();
+    bool ok = Len(com(a) - v0a - v) < 1e-9 && A[CalfL].v.x < A[Chest].v.x && A[Chest].v.x > v.x;
+    // arm hanging down, blast along +x: ω about cross(-up, x) = +z... tip moves +x; thighs the other way
+    ok = ok && A[UpperArmL].omega.z > 0 && A[UpperArmR].omega.z > 0 && A[ThighL].omega.z < 0 && A[ThighR].omega.z < 0;
+    ok = ok && std::fabs(A[UpperArmL].omega.z - b.Bodies()[UpperArmL].omega.z) > 1;
+    for (const Body& x : c.Bodies()) ok = ok && std::fabs(x.v.y - 2) < 1e-9 && Len(x.omega) < 1e-12; // overhead: uniform
+    for (const Body& x : z.Bodies()) ok = ok && Len(x.v) < 1e-12 && Len(x.omega) < 1e-12;
+    for (const Body& x : A) ok = ok && std::isfinite(x.v.x) && std::isfinite(x.omega.z);
+    std::printf("M12 AddBlast unit check: %s (chest %.2f calf %.2f armL w %.2f thighL w %.2f)\n", ok ? "PASS" : "FAIL",
+                A[Chest].v.x, A[CalfL].v.x, A[UpperArmL].omega.z, A[ThighL].omega.z);
+    return ok;
 }
 
 int main(int argc, char** argv)
@@ -789,7 +862,7 @@ int main(int argc, char** argv)
                     r.fails, r.runs, r.insideFrames, r.restInside);
         return 0;
     }
-    bool allOk = true;
+    bool allOk = CheckAddBlast() && CheckReuse();
     Result first;
     std::vector<Scenario> runs = scenarios; // 60 fps, then 30 fps, 20 fps and variable dt (reviewer fix 1)
     for (int mode = 1; mode <= 3; ++mode)
@@ -833,6 +906,7 @@ int main(int argc, char** argv)
         if (base == "hit_cns") hitOk = r.maxToneAt50ms <= 0.01;
         if (base == "blast_frag" || base == "blast_rocket") hitOk = r.pelvisDispX > 0.05; // DESIGN M11: away from the blast
         if (base == "blast_rocket_back") hitOk = r.pelvisDispX < -0.05;
+        if (base == "blast_rocket" || base == "blast_rocket_back") hitOk = hitOk && r.pelvisDrop03 > 0.05; // M12: tips over
         // DESIGN M8: residual tone keeps torso/leg deaths awake until residualEnd (3 s); head shots get none
         if ((sc.zone == Zone::Torso || sc.zone == Zone::LegL || sc.zone == Zone::LegR) && r.settleTime < 3.0) hitOk = false;
         if (sc.zone == Zone::Cns && r.cnsResidual > 0) hitOk = false; // head shots get no residual (direct, not settle time)
@@ -866,7 +940,7 @@ int main(int argc, char** argv)
         if (g_verbose || std::getenv("PROBE_CATCH"))
             std::printf("    catch %s: hand %.2fs trunk %.2fs handAhead %+.2fm\n", sc.name.c_str(), r.handFloorT,
                         r.trunkFloorT, r.handAhead);
-        if (sc.zone != Zone::None)
+        if (sc.zone != Zone::None || Len(sc.blast) > 0)
             std::printf("    %s: headX=%+.3f headLeft=%+.3f rest=%.2f dispX=%+.3f dispLeft=%+.3f drop@0.3s=%.3f tone@50ms=%.3f\n", sc.name.c_str(),
                         r.headDispX, r.headDispLeft, r.restTime, r.pelvisDispX, r.pelvisDispLeft, r.pelvisDrop03, r.maxToneAt50ms);
         bool ghostOk = sc.pile || r.ghosts1 == 0; // fix F: touching the floor/walls is not "behind geometry" (pile: on a body)
@@ -887,9 +961,14 @@ int main(int argc, char** argv)
         if (g_verbose)
             std::printf("    worst limit: joint above seg %d at frame %d; minFloor in frames 0-9: %+.4f; max roll seg %d at "
                         "%.2fs (|w| %.0f)\n", r.worstJoint, r.worstFrame, r.minFloorEarly, r.rollSeg, r.rollT, r.rollOmega);
+        g_stepUs += r.activeStepUs, g_steps += r.activeSteps;
+        g_armsUp += r.armsUp, g_arms += 2, g_sleepSum += r.settleTime, ++g_sleepN;
+        if (r.armsUp && g_verbose) std::printf("    %s: %d arm(s) over the head at rest\n", sc.name.c_str(), r.armsUp);
         allOk = allOk && ok;
         if (i == 0) first = r;
     }
+    std::printf("M14 cost: %.1f us per simulating step (reported)\n", g_stepUs / std::max<long long>(g_steps, 1));
+    std::printf("M13 arms over the head at rest: %d/%d; mean sleep %.2fs, mean bend at rest elbow %.0f° knee %.0f° (reported)\n", g_armsUp, g_arms, g_sleepSum / std::max(g_sleepN, 1), g_elbowSum / std::max(g_arms, 1), g_kneeSum / std::max(g_arms, 1));
     Scenario zs = scenarios[0];
     zs.zeroNormals = true;
     Result rz = Run(zs, nullptr);
@@ -962,7 +1041,9 @@ int main(int argc, char** argv)
         Scenario b = a;
         b.settleRamp = 0;
         Result ra = Run(a, nullptr), rb = Run(b, nullptr);
-        bool rampOk = !ra.failed && !rb.failed && rb.keEnd > 0 && ra.keEnd < 0.3 * rb.keEnd;
+        // DESIGN M13/M14: or calm and the ramp still removes half (M13 lowers both runs: 0.052 vs 0.156 J/body), reviewer
+        bool rampOk = !ra.failed && !rb.failed && rb.keEnd > 0 &&
+                      (ra.keEnd < 0.3 * rb.keEnd || (ra.keEnd < 0.1 && ra.keEnd < 0.5 * rb.keEnd));
         std::printf("settle ramp: %s (kinetic energy at the %.1f s freeze, J/body: ramp %.4f, off %.4f)\n",
                     rampOk ? "PASS" : "FAIL", a.maxSimTime, ra.keEnd, rb.keEnd);
         allOk = allOk && rampOk;

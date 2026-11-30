@@ -124,7 +124,9 @@ struct Joint {
     // drive (DESIGN M3a): pull the relative rotation conj(qa)·qb towards driveTarget with stiffness driveStiffness
     // (N·m/rad, compliance = 1/k); 0 = off
     Q driveTarget;
+    Q restTarget;         // the owner's default drive target (ragdoll: the death pose, DESIGN M13)
     double driveStiffness = 0;
+    bool driveDamped = true; // PD damping with the drive (DESIGN M3a); false for the weak M13 neutral spring
 };
 
 struct ContactPlane {   // static half-space: Dot(n, p) >= d is outside
@@ -139,6 +141,7 @@ struct ShapePoint {     // capsule end sphere on a body, for contacts
     int body = -1;
     V3 local;           // sphere centre, body frame
     double radius = 0;
+    double friction = 1; // scale on the static friction (0 = no static stick, dynamic friction still applies: the head, DESIGN M14)
 };
 
 struct SolverParams {
@@ -183,6 +186,7 @@ void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, cons
                const std::vector<Capsule>* obstacleCapsules = nullptr); // vs obstacles (default: capsules)
 
 // Diagnostics
+double HingeAngle(const Joint& j, Q qa, Q qb); // rad, the angle the hinge limits use (flexion > 0)
 double SoftLimitExcess(const std::vector<Body>& bodies, const Joint& j); // rad past the ellipse or the M8 zone (0 = inside/none)
 double NearStop(const std::vector<Body>& bodies, const Joint& j, double margin); // rad into the band `margin` inside the hard stops
 double JointError(const std::vector<Body>& bodies, const Joint& j); // anchor separation (m)

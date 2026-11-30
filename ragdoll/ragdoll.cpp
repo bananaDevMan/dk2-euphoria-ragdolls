@@ -305,6 +305,7 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
             j.softCompliance = 1.0 / (params.softZoneK * std::pow(params.massKg / 80.0, 4.0 / 3.0));
         }
         j.driveTarget = Conj(bodies_[p].q) * bodies_[s].q; // the death pose (DESIGN M3a); off until a tone is set
+        j.restTarget = j.driveTarget; // DESIGN M13: restored after a neutral step
         joints_.push_back(j);
     }
 
@@ -339,11 +340,14 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
     shapes_.clear();
     for (int s = 0; s < kSegCount; ++s) {
         double comLen = kSeg[s].comFrac * len[s], r = kSeg[s].radius;
-        shapes_.push_back({s, {0, -comLen, 0}, r});
-        shapes_.push_back({s, {0, len[s] - comLen, 0}, r});
+        // DESIGN M14: no static stick on the head (skull/helmet slides over a desk edge; dynamic friction stays); with it the neck limit pinned it and the
+        // torso sliding off tore it free at ~4 m/s. Only 0 kept the neck in its limit (×0.25/×0.5 sweep, LOG M14)
+        const double fr = s == Head ? 0.0 : 1.0;
+        shapes_.push_back({s, {0, -comLen, 0}, r, fr});
+        shapes_.push_back({s, {0, len[s] - comLen, 0}, r, fr});
         for (int bone : map.extraContacts[s]) {
             if (valid(bone)) {
-                shapes_.push_back({s, InvRotate(bodies_[s].q, Pos(pose1[bone]) - bodies_[s].x), 0.04});
+                shapes_.push_back({s, InvRotate(bodies_[s].q, Pos(pose1[bone]) - bodies_[s].x), 0.04, fr});
             }
         }
     }
@@ -690,6 +694,33 @@ V3 Ragdoll::ChestForward() const
     return Len(fwd) > 1e-6 ? Norm(fwd) : fwd;
 }
 
+// NEUTRAL (DESIGN M13): relaxed pose targets for shoulders (direction in the chest frame, twist free) and elbows
+// (40°). Returns false for joints M13 leaves alone or a degenerate chest frame.
+bool Ragdoll::NeutralTarget(Joint& j) const
+{
+    const Seg s = Seg(j.b);
+    const Body& A = bodies_[j.a];
+    const Body& B = bodies_[j.b];
+    if (s == UpperArmL || s == UpperArmR) {
+        const V3 up = Rotate(bodies_[Chest].q, {0, 1, 0});
+        const V3 fwd = ChestForward();
+        if (Len(fwd) < 0.5) {
+            return false;
+        }
+        const V3 left = Cross(up, fwd);
+        const V3 d = Norm(up * -0.7 + fwd * 0.4 + (s == UpperArmL ? left : left * -1.0) * 0.6);
+        j.driveTarget = Conj(A.q) * (FromTo(Rotate(B.q, {0, 1, 0}), d) * B.q);
+        return true;
+    }
+    if (s != ForearmL && s != ForearmR) {
+        return false; // knees: no measurable bend at a safe K, and they broke leg-hit reactions at K ≥ 3 (LOG M13)
+    }
+    // rotate B about the world hinge axis by (want − now), in the limits' own signed angle (flexion > 0)
+    const double d = 40 * kDeg - HingeAngle(j, A.q, B.q);
+    j.driveTarget = Conj(A.q) * (AxisAngle(Rotate(A.q, j.axisA), d) * B.q);
+    return true;
+}
+
 // FENCE (DESIGN M9, RESEARCH §10): one arm points forward from the chest with the elbow straight, the other hangs bent
 // at the elbow (~110°). Targets follow the chest every step, so the pose rides the fall. During the release the arms
 // hold whatever pose they are in while the tone fades, so they sink under their own weight (no active push).
@@ -876,13 +907,31 @@ V3 BlastVelocity(V3 away, double force, bool explosive, double gain)
     return dir * v + V3{0, 0.3 * v, 0};
 }
 
-void Ragdoll::AddVelocity(V3 v)
+void Ragdoll::AddBlast(V3 v, const double u[4])
 {
     if (!active_) {
         return;
     }
-    for (Body& b : bodies_) {
-        b.v += v;
+    // DESIGN M12: upper body faster, legs lag (feet planted), normalised so the COM velocity stays v (M11 tuning)
+    static constexpr double kW[kSegCount] = {1.0, 1.1, 1.2, 1.25, 1.2, 1.25, 1.2, 1.25, 0.7, 0.4, 0.7, 0.4};
+    V3 h{v.x, 0, v.z};
+    double sp = Len(h);
+    bool shaped = sp > 1e-3; // overhead or none: uniform (M11)
+    double mw = 0, m = 0;
+    for (int s = 0; s < kSegCount; ++s) {
+        double ms = bodies_[s].invMass > 0 ? 1 / bodies_[s].invMass : 0;
+        mw += ms * kW[s], m += ms;
+    }
+    double norm = mw > 0 ? m / mw : 1;
+    // arms: tip thrown away from the blast; thighs: swing towards it. ~1.5 rad/s per m/s, each limb random 0.6-1.4
+    V3 axis = shaped ? Cross(V3{0, -1, 0}, h * (1 / sp)) : V3{};
+    const int limb[4] = {UpperArmL, UpperArmR, ThighL, ThighR};
+    for (int s = 0; s < kSegCount; ++s) {
+        bodies_[s].v += shaped ? v * (kW[s] * norm) : v;
+    }
+    for (int k = 0; shaped && k < 4; ++k) {
+        double r = 0.6 + 0.8 * std::clamp(std::isfinite(u[k]) ? u[k] : 0.5, 0.0, 1.0);
+        bodies_[limb[k]].omega += axis * ((k < 2 ? 1.5 : -1.0) * sp * r);
     }
 }
 
@@ -915,6 +964,11 @@ void Ragdoll::Step(double dt, const World* world, const std::vector<StaticCapsul
     }
     dt = std::min(dt, 0.05); // hitches: clamp (DESIGN §2)
     time_ += dt;
+    for (Joint& j : joints_) { // DESIGN M13: the neutral target lasts one step; reactions see the death pose
+        if (!j.driveDamped) {
+            j.driveTarget = j.restTarget;
+        }
+    }
     UpdateCatch();
     UpdateClutch();
     UpdateFence();
@@ -924,6 +978,11 @@ void Ragdoll::Step(double dt, const World* world, const std::vector<StaticCapsul
         const double active = Tone(GroupOf(Seg(j.b)));
         const double tone = DriveTone(GroupOf(Seg(j.b)));
         j.driveStiffness = tone * params_.toneK[GroupOf(Seg(j.b))] * kScale;
+        j.driveDamped = true;
+        if (tone <= 0 && params_.neutralK > 0 && NeutralTarget(j)) { // DESIGN M13: passive pull, the weakest drive
+            j.driveStiffness = params_.neutralK * kScale;
+            j.driveDamped = false; // PD damping ∝ √(k·w) froze light limbs (LOG M13)
+        }
         // DESIGN M8: the end-range zone acts unless a reaction (catch, clutch, M3a schedule) drives the limb; the
         // residual tone is passive-like and keeps it (review: else the zone was off for ~3 s of every torso death)
         j.softMargin = active > 0 || j.softCompliance < 0 ? 0 : params_.softMarginDeg * kDeg;

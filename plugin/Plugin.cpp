@@ -24,7 +24,7 @@
 #include "rdmath.h"
 #include "skeleton.h"
 
-DK2ML_PLUGIN_MANIFEST(1, "Euphoria Ragdolls", "1.2.0", "bananaDevMan", "", 113);
+DK2ML_PLUGIN_MANIFEST(1, "Euphoria Ragdolls", "1.3.0", "bananaDevMan", "", 113);
 
 namespace {
 
@@ -169,8 +169,10 @@ float g_duckChance = 0.35f;    // M6: share of standing stuns that duck instead 
 float g_softLimitK = 200.0f; // soft anatomical joint limits, N·m/rad; 0 = off (DESIGN M3a-B; user: looked good at 200)
 float g_residualTone = 0.05f; // DESIGN M8: muscle tone left after the death reaction, fading out by g_residualEnd
 float g_residualEnd = 3.0f;   // M8: s after death when that tone is gone
+float g_neutralK = 3.0f;      // M13 (on since M14, LOG M13): passive pull of the arms towards a relaxed pose, N·m/rad; 0 = off
 float g_shoulderK = 50.0f;    // M8: shoulder end-range resistance, N·m/rad; 0 = off
-float g_fenceChance = 0.5f;   // DESIGN M9: share of head-shot deaths that tense the arms ("fencing response") first
+std::minstd_rand g_rng(GetTickCount()); // death reactions and M12 blast spin (looks only)
+float g_fenceChance = 0.15f;  // DESIGN M9: share of head-shot deaths that tense the arms ("fencing response") first
 float g_blastForce = 1.0f;    // DESIGN M11: explosive deaths pushed away from the blast; 0 = passive collapse
 std::wstring g_settingsFile;
 // One row per main menu setting, in menu order: ini key ([settings]), control, range. Drives load, save, the menu
@@ -218,9 +220,12 @@ const Setting kSettings[] = {
     {L"shoulderK", DK2ML_OPTION_FLOAT, &g_shoulderK, "Shoulder resistance",
      "Shoulders stiffen in the last 10° before their limit instead of stopping dead. 0 = off; 50 = default", 0, 200,
      "%.0f"},
+    {L"neutralK", DK2ML_OPTION_FLOAT, &g_neutralK, "Relaxed arm pull",
+     "Dead arms drift gently towards a relaxed pose (shoulders forward, elbows bent) instead of resting over the head. "
+     "Gravity still wins. 0 = off (v1.2 feel); 3 = default", 0, 6, "%.1f"},
     {L"fenceChance", DK2ML_OPTION_FLOAT, &g_fenceChance, "Head-shot tensing chance",
      "Share of head-shot deaths where the arms go rigid for 1-3 s (one out, one bent) and then relax over 2 s. Seen "
-     "after head impacts; artistic licence for gunshots. 0 = off", 0, 1, "%.2f"},
+     "after head impacts; artistic licence for gunshots. 0 = off; 0.15 = default", 0, 1, "%.2f"},
     {L"clutchChance", DK2ML_OPTION_FLOAT, &g_clutchChance, "Clutch wound chance",
      "Share of torso/leg deaths where one hand goes to the wound. 0 = off", 0, 1, "%.2f"},
     {L"flinchStrength", DK2ML_OPTION_FLOAT, &g_flinchStrength, "Flinch strength",
@@ -369,6 +374,7 @@ rd::RagdollParams MakeParams(float scale)
     p.residualTone = g_residualTone; // DESIGN M8
     p.residualEnd = g_residualEnd;
     p.softZoneK = g_shoulderK;
+    p.neutralK = g_neutralK; // DESIGN M13
     p.catchFall = g_catchFall;
     p.solver.linearDamping = g_adv.linDamp;
     p.solver.angularDamping = g_adv.angDamp;
@@ -893,12 +899,17 @@ void WriteGlobals(void* sk, int n, const Mat34* global)
     char* att = static_cast<char*>(LN_list(list));
     int count = LN_elements(list);
     if (att && count >= 0 && count <= LN_size(list)) {
+        // The game's own pass (FINDINGS "Nested attachments"): list order, and a parent may be a main node, another
+        // entry (scope → weapon node, NVG → helmet node; usually earlier in the list) or dummyRoot.
         const char* base = NodeAt(sk, 0);
+        const char* root = reinterpret_cast<const char*>(dummyRoot.Address());
+        const ptrdiff_t stride = NodeSize.Get();
         for (int a = 0; a < count; ++a) {
-            char* node = att + a * NodeSize.Get();
+            char* node = att + a * stride;
             const char* p = static_cast<const char*>(N_parent(node));
-            ptrdiff_t d = p - base;
-            if (p && d >= 0 && d % NodeSize.Get() == 0 && d / NodeSize.Get() < n) {
+            ptrdiff_t d = p - base, e = p - att;
+            if (p && ((d >= 0 && d % stride == 0 && d / stride < n) || (e >= 0 && e % stride == 0 && e / stride < count) ||
+                      p == root)) {
                 N_global(node) = rd::Mul(N_global(p), N_local(node));
             }
         }
@@ -1345,7 +1356,7 @@ void StartRagdoll(Tracked& t, void* sk)
         hitDmg = int(hit->damage);
         rd::V3 d{double(hit->hitPos.x - hit->fromPos.x), 0, double(hit->hitPos.z - hit->fromPos.z)};
         if (rd::Len(d) > 1e-3) { // shooter → target (fromDir's sign is UNVERIFIED, DESIGN §4)
-            static std::minstd_rand rng(GetTickCount());
+            std::minstd_rand& rng = g_rng;
             push = rd::Norm(d);
             severity = std::fmin(std::fmax(hit->force / 10.0, 0.05), 1.0); // DESIGN M5: the game's per-weapon force
             rd::ZoneWeights w{g_wCns, g_wTorso, g_wLegs};
@@ -1367,7 +1378,9 @@ void StartRagdoll(Tracked& t, void* sk)
         Vec3 o = E_origin(t.human);
         blast = rd::BlastVelocity({double(o.x - hit->fromPos.x), 0, double(o.z - hit->fromPos.z)}, hit->force,
                                   hit->heavy, g_blastForce);
-        t.rag.AddVelocity(blast);
+        std::uniform_real_distribution<double> u01(0, 1);
+        const double u[4] = {u01(g_rng), u01(g_rng), u01(g_rng), u01(g_rng)}; // DESIGN M12: per-limb spin
+        t.rag.AddBlast(blast, u);
     }
     t.origin0 = E_origin(t.human);
     ++g_stats.started;
@@ -2086,7 +2099,7 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo*)
     api->Log("advanced: linearDamping %.3f angularDamping %.3f friction %.2f/%.2f sleepThreshold %.4f bodyMassKg %.0f "
              "tone head/trunk/arms/legs %.2f/%.2f/%.2f/%.2f", g_adv.linDamp, g_adv.angDamp, g_adv.sFric, g_adv.dFric,
              g_adv.sleep, g_adv.mass, g_adv.tone[0], g_adv.tone[1], g_adv.tone[2], g_adv.tone[3]);
-    api->Log("M8: residualTone %.2f residualEnd %.1f s shoulderK %.0f; M9 fenceChance %.2f", g_residualTone, g_residualEnd,
-             g_shoulderK, g_fenceChance);
+    api->Log("M8: residualTone %.2f residualEnd %.1f s shoulderK %.0f neutralK %.1f; M9 fenceChance %.2f", g_residualTone, g_residualEnd,
+             g_shoulderK, g_neutralK, g_fenceChance);
     return 0;
 }

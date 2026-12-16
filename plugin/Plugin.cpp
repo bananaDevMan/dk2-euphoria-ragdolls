@@ -16,6 +16,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <functional>
+#include <unordered_map>
 
 #include "dk2ml.hpp"
 #include "flinch.h"
@@ -24,7 +26,7 @@
 #include "rdmath.h"
 #include "skeleton.h"
 
-DK2ML_PLUGIN_MANIFEST(1, "Euphoria Ragdolls", "1.3.0", "bananaDevMan", "", 113);
+DK2ML_PLUGIN_MANIFEST(1, "Euphoria Ragdolls", DK2_MOD_VERSION, "bananaDevMan", "", 115);
 
 namespace {
 
@@ -149,10 +151,12 @@ int g_nodeCount = 0;           // N, from the sanity check
 
 // --- settings (Modloader screen; saved to GetConfigDir()/settings.ini, R16) ---
 bool g_enabled = true;
+bool g_adaptive = true;
 bool g_verbose = false; // DESIGN §6: per-event lines (hits, deaths, ragdoll start/sleep, flinches) only when on
 #define VLog(...) (g_verbose ? g_api->Log(__VA_ARGS__) : void())
 int g_maxActive = 6; // simulating at once; older ones freeze (DESIGN §5)
 float g_hitImpulse = 1.0f;                              // m/s at weapon force 10 (DESIGN M5)
+int g_critLimpPercent = 30;
 float g_wCns = 0.20f, g_wTorso = 0.55f, g_wLegs = 0.25f; // death zone weights (DESIGN §4)
 bool g_catchFall = true; // DESIGN M4a
 #ifdef DK2_DEV_TOOLS
@@ -189,6 +193,8 @@ struct Setting {
 const Setting kSettings[] = {
     {L"enabled", DK2ML_OPTION_BOOL, &g_enabled, "Ragdolls on death",
      "Killed humans collapse physically instead of playing a canned death clip"},
+    {L"adaptive", DK2ML_OPTION_BOOL, &g_adaptive, "Adaptive reactions",
+     "Adapt steps, knee drops, bracing and body contact to posture and momentum. Applies to new reactions."},
     {L"maxActive", DK2ML_OPTION_INT, &g_maxActive, "Max simulating ragdolls",
      "More at once costs CPU; the oldest freeze in place", 1, 16, "%d"},
     {L"catchFall", DK2ML_OPTION_BOOL, &g_catchFall, "Catch fall",
@@ -204,12 +210,14 @@ const Setting kSettings[] = {
     {L"hitImpulse", DK2ML_OPTION_FLOAT, &g_hitImpulse, "Hit push",
      "Speed a killing bullet adds to the hit body part, per 10 of the weapon's force. At 1.0: 416 0.1, pistol 0.2, "
      "shotgun 0.3, sniper 0.5, AK 0.6 m/s. 1 = realistic default", 0, 3, "%.2f m/s"},
+    {L"critLimpPercent", DK2ML_OPTION_INT, &g_critLimpPercent, "Critical hit limp chance",
+     "Remaining critical kills use torso and leg weights. Set to 100% for the original behavior.", 0, 100, "%d%%"},
     {L"zoneCns", DK2ML_OPTION_FLOAT, &g_wCns, "Zone weight: head/spine",
-     "Non-crit deaths: share that drop instantly limp (crit kills always do)", 0, 1, "%.2f"},
+     "Relative weight of instant limp reactions on non-critical kills only", 0, 1, "%.2f"},
     {L"zoneTorso", DK2ML_OPTION_FLOAT, &g_wTorso, "Zone weight: torso",
-     "Non-crit deaths: share that crumple after a short hold", 0, 1, "%.2f"},
+     "Relative weight of crumpling after a short hold, including non-limp critical kills", 0, 1, "%.2f"},
     {L"zoneLegs", DK2ML_OPTION_FLOAT, &g_wLegs, "Zone weight: legs",
-     "Non-crit deaths: share that buckle on the leg facing the shooter", 0, 1, "%.2f"},
+     "Relative weight of leg buckling, including non-limp critical kills", 0, 1, "%.2f"},
     {L"softLimitK", DK2ML_OPTION_FLOAT, &g_softLimitK, "Joint realism (soft limits)",
      "Pulls hips, spine and neck back toward human ranges. 0 = off; 200 = default (tested)", 0, 1000, "%.0f"},
     {L"residualTone", DK2ML_OPTION_FLOAT, &g_residualTone, "Muscle tone after death",
@@ -475,6 +483,15 @@ int FindNode(void* skeleton, const char* name)
     return -1;
 }
 
+// An attachment may belong to a separate allocation. Compare integer addresses before indexing.
+int NodeIndex(const char* p, const char* base, int count)
+{
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p), start = reinterpret_cast<uintptr_t>(base);
+    if (!p || addr < start || count <= 0) return -1;
+    const uintptr_t offset = addr - start, stride = NodeSize.Get(); // positive after SanityOk
+    return offset % stride == 0 && offset / stride < uintptr_t(count) ? int(offset / stride) : -1;
+}
+
 // Parent indices from the game's pParent pointers, guarded (DESIGN §2). False if any pointer is outside the skeleton.
 bool ParentIndices(void* skeleton, int n, int* parent)
 {
@@ -486,11 +503,8 @@ bool ParentIndices(void* skeleton, int n, int* parent)
             parent[i] = rd::kRootParent;
             continue;
         }
-        ptrdiff_t d = p - base;
-        if (!p || d < 0 || d % NodeSize.Get() != 0 || d / NodeSize.Get() >= n) {
-            return false;
-        }
-        parent[i] = static_cast<int>(d / NodeSize.Get());
+        parent[i] = NodeIndex(p, base, n);
+        if (parent[i] < 0) return false;
     }
     return rd::ValidateParents(parent, n);
 }
@@ -615,22 +629,17 @@ struct LastHit {
     bool crit; // logged on ragdoll start: does crit mark only some kills? (user request 2026-11-26, FINDINGS §12)
     bool heavy; // DAMAGE_EXPLOSIVE: inner band of rockets/vests/charges (DESIGN M11)
 };
-LastHit g_lastHits[128];
-int g_lastHitCount = 0;
+std::unordered_map<const void*, LastHit> g_lastHits;
 
 LastHit* FindHit(const void* h)
 {
-    for (int i = 0; i < g_lastHitCount; ++i) {
-        if (g_lastHits[i].human == h) {
-            return &g_lastHits[i];
-        }
-    }
-    return nullptr;
+    auto it = g_lastHits.find(h);
+    return it == g_lastHits.end() ? nullptr : &it->second;
 }
 
 void ResetMission()
 {
-    g_lastHitCount = 0;
+    g_lastHits.clear();
     g_hits = g_deaths = 0;
 }
 
@@ -709,13 +718,20 @@ int HumanUpdatePre(DK2ML_Regs* regs, void*)
 struct GameWorld : rd::World {
     const void* self = nullptr; // the dead human: its own shapes are ignored
     mutable int rays = 0;
+    mutable long long rayTicks = 0;
     bool Raycast(rd::V3 from, rd::V3 dir, double maxDist, double* t, rd::V3* n) const override
     {
         ++rays;
         Vec3 nn{};
         const void* e = nullptr;
+        LARGE_INTEGER before{}, after{};
+        if (g_verbose) QueryPerformanceCounter(&before);
         float d = Ray(self, {float(from.x), float(from.y), float(from.z)}, {float(dir.x), float(dir.y), float(dir.z)},
                       float(maxDist), nullptr, &nn, &e);
+        if (g_verbose) {
+            QueryPerformanceCounter(&after);
+            rayTicks += after.QuadPart - before.QuadPart;
+        }
         if (d < 0) {
             return false;
         }
@@ -735,11 +751,16 @@ struct Tracked {
     int n = 0;
     int parent[kMaxNodes];
     rd::BoneMap map;
-    std::vector<Mat34> pose0;
+    std::vector<Mat34> pose0, displayedPose;
     int time0 = 0, startMs = 0;
     double floorY = 0;
     rd::Ragdoll rag;
-    bool sleepLogged = false;
+    bool sleepLogged = false, reachedSurface = false;
+    rd::V3 startForward{};
+    double minHeadGap = 0, peakBackSpeed = 0, peakRise = 0, startHipY = 0;
+    int launchMs = 0;
+    int turnMs = 0;
+    double turn = 0, peakTurn = 0;
     Vec3 origin0{};
     double sumUs = 0, maxUs = 0;
     // The entity transform at Die: the game turns the corpse entity in the next 1-2 frames (often 90-225°), so the
@@ -748,7 +769,7 @@ struct Tracked {
     float entYawPre = 0, entYawDie = 0, relYawDie = 0; // LOG 2026-11-28 snap at death: entity yaw before/after Die,
                                                        // body-vs-entity yaw of the last displayed bones (deg)
     int maxUsDtMs = 0, maxUsRays = 0, maxUsStep = 0; // the slowest step: its frame dt, rays, index (performance)
-    int steps = 0;
+    int sequence = 0, steps = 0, exchanges = 0;
     long rays = 0; // rays cast by this ragdoll's steps (cost, DESIGN fix F)
     double maxLimitDeg = 0, maxRoll = 0; // diagnostics for twisted limbs (LOG M3a issue B)
     int maxRollSeg = -1, maxLimitSeg = -1;
@@ -907,9 +928,7 @@ void WriteGlobals(void* sk, int n, const Mat34* global)
         for (int a = 0; a < count; ++a) {
             char* node = att + a * stride;
             const char* p = static_cast<const char*>(N_parent(node));
-            ptrdiff_t d = p - base, e = p - att;
-            if (p && ((d >= 0 && d % stride == 0 && d / stride < n) || (e >= 0 && e % stride == 0 && e / stride < count) ||
-                      p == root)) {
+            if (p && (p == root || NodeIndex(p, base, n) >= 0 || NodeIndex(p, att, count) >= 0)) {
                 N_global(node) = rd::Mul(N_global(p), N_local(node));
             }
         }
@@ -938,19 +957,18 @@ void WritePose(Tracked& t, void* sk)
     WriteGlobals(sk, t.n, global);
 }
 
-// Capture frames (before the ragdoll writes): show the animated pose on the entity transform at Die, not on the turned
-// corpse entity, so the body doesn't flicker to the new facing for 1-2 frames (user saw it; capture0 log: the entity
-// had turned 22-158° by then, LOG snap). Same bones, re-expressed: inverse(tr now) · trDie · global.
+// Hold the last displayed bones in world space, including any flinch or stagger. Reading the
+// current globals here would show the first frame of the game's death clip, even while paused.
 void HoldDiePose(const Tracked& t, void* sk)
 {
     static Mat34 global[kMaxNodes];
     bool ok = false;
-    Mat34 m = rd::Mul(rd::Inverse(EntityTr(t.human), &ok), t.trDie);
+    const Mat34 inv = rd::Inverse(EntityTr(t.human), &ok);
     if (!ok) {
         return;
     }
     for (int i = 0; i < t.n; ++i) {
-        global[i] = rd::Mul(m, N_global(NodeAt(sk, i)));
+        global[i] = rd::Mul(inv, t.displayedPose[i]);
     }
     WriteGlobals(sk, t.n, global);
 }
@@ -961,6 +979,8 @@ struct Flincher {
     const void* animMgr = nullptr;
     int n = 0;
     int parent[kMaxNodes];
+    rd::MotionProfile profile;
+    Vec3 accumulated{};
     rd::FlinchRig rig;
     rd::Flinch f;
     bool pending = false; // a hit waits for the next pose update (after AddHurtAnimation set its duration)
@@ -1032,6 +1052,7 @@ Flincher* EntryFor(void* h)
         }
         auto nf = std::make_unique<Flincher>();
         nf->human = h;
+        if (g_adaptive) nf->profile = rd::MotionProfile::For(E_colIndex(h));
         nf->animMgr = sk;
         nf->n = Sk_numNodes(sk);
         rd::FlinchRig& r = nf->rig;
@@ -1134,6 +1155,9 @@ void QueueFlinch(void* h, const void* d, bool explosive)
     fl->dmg = D_damage(d);
     // severity (DESIGN M3b): armor stops give a fixed medium jolt; flesh hits scale with damage
     fl->severity = fl->armor && fl->dmg <= 0 ? 0.6f : std::fmin(std::fmax(fl->dmg / 40.0f, 0.3f), 1.5f);
+    // Combine hits received before the next skeleton update in world space.
+    if (fl->profile.adaptive && rd::Length(fl->push) > 1e-4f)
+        fl->accumulated = fl->accumulated + fl->push * (fl->severity / rd::Length(fl->push));
     fl->durS = g_flinchFallbackMs / 1000.0f;
     fl->fromClip = false;
     ++g_flinchStats.started;
@@ -1226,6 +1250,11 @@ void FlinchFrame(const void* am, void* sk)
     }
     if (fl->pending) {
         fl->pending = false;
+        if (fl->profile.adaptive && !fl->lethal) {
+            fl->push = fl->accumulated;
+            fl->severity = std::min(2.0f, rd::Length(fl->push));
+        }
+        fl->accumulated = {};
         bool ok = false;
         Mat34 inv = rd::Inverse(EntityTr(fl->human), &ok);
         if (ok) {
@@ -1238,7 +1267,7 @@ void FlinchFrame(const void* am, void* sk)
                 fl->f.Hit(m, fl->severity, fl->durS, p);
             }
             if (g_stagger) {
-                fl->st.Push(m, fl->severity, g_flinchStrength); // stacks (DESIGN M7)
+                fl->st.Push(m, fl->severity, g_flinchStrength, fl->profile); // stacks (DESIGN M7)
             }
             if (fl->lethal) {
                 fl->lethal = false;
@@ -1322,7 +1351,8 @@ void FlinchFrame(const void* am, void* sk)
 
 void StartRagdoll(Tracked& t, void* sk)
 {
-    if (ActiveCount() >= g_maxActive && !FreezeOneSettled()) {
+    const int running = ActiveCount();
+    if (running > g_maxActive || (running == g_maxActive && !FreezeOneSettled())) {
         g_api->Log("ragdoll skipped h=%p: cap (%d active, none settled)", t.human, g_maxActive);
         ++g_stats.skipped;
         t.state = Tracked::Simulating; // with an inactive ragdoll: Release below
@@ -1336,7 +1366,13 @@ void StartRagdoll(Tracked& t, void* sk)
     WorldPose(t.human, sk, t.n, pose1, &t.trDie);
     double dt1 = (GameTimeMs() - t.time0) / 1000.0;
     rd::RagdollParams params = MakeParams(E_scale(t.human));
-    if (!t.rag.Init(t.map, t.n, bind, t.pose0.data(), pose1, dt1, t.floorY, params)) {
+    if (g_adaptive) {
+        params.profile = rd::MotionProfile::For(E_colIndex(t.human));
+        const Flincher* fl = FindFlincher(t.human);
+        if (g_stagger && fl && fl->animMgr == t.animMgr && fl->st.Active())
+            params.staggerFatigue = fl->st.Fatigue();
+    }
+    if (!t.rag.Init(t.map, t.n, bind, t.pose0.data(), pose1, dt1, t.floorY, params, t.displayedPose.data())) {
         g_api->Log("ragdoll skipped h=%p: Init rejected the skeleton (degenerate segment)", t.human);
         ++g_stats.skipped;
         t.state = Tracked::Simulating; // with an inactive ragdoll: Release below
@@ -1344,6 +1380,20 @@ void StartRagdoll(Tracked& t, void* sk)
     }
     t.state = Tracked::Simulating;
     t.startMs = GameTimeMs();
+    if (g_verbose) {
+        static Mat34 world[kMaxNodes];
+        static bool driven[kMaxNodes];
+        t.rag.BoneWorld(world, driven);
+        float clipDelta = 0, startError = 0;
+        for (int i = 0; i < t.n; ++i) {
+            if (!driven[i]) continue;
+            const Vec3 saved = t.displayedPose[i].Translation();
+            clipDelta = std::max(clipDelta, rd::Length(pose1[i].Translation() - saved));
+            startError = std::max(startError, rd::Length(world[i].Translation() - saved));
+        }
+        VLog("handoff h=%p clipDelta=%.3fm startError=%.6fm", t.human, clipDelta, startError);
+    }
+    t.displayedPose.clear();
     // death reaction (DESIGN M3a): the last hit within 1 s (FINDINGS §12: it may arrive just after Die)
     rd::Zone zone = rd::Zone::None;
     rd::V3 push{};
@@ -1360,9 +1410,8 @@ void StartRagdoll(Tracked& t, void* sk)
             push = rd::Norm(d);
             severity = std::fmin(std::fmax(hit->force / 10.0, 0.05), 1.0); // DESIGN M5: the game's per-weapon force
             rd::ZoneWeights w{g_wCns, g_wTorso, g_wLegs};
-            // crit = the game's one-shot "A zone" kill: limp, so no clutch or catchfall (DESIGN fix D, user decision)
-            zone = hit->crit ? rd::Zone::Cns
-                             : rd::PickZone(std::uniform_real_distribution<double>(0, 1)(rng), w, push, t.rag.LeftDir());
+            zone = rd::PickZone(std::uniform_real_distribution<double>(0, 1)(rng), w, push,
+                                t.rag.LeftDir(), hit->crit, g_critLimpPercent);
             bool clutch = g_clutchChance > 0 && std::uniform_real_distribution<double>(0, 1)(rng) < g_clutchChance; // M4b
             t.rag.SetHit(zone, push, severity, clutch);
             if (zone == rd::Zone::Cns && g_fenceChance > 0 && std::uniform_real_distribution<double>(0, 1)(rng) < g_fenceChance) {
@@ -1383,16 +1432,25 @@ void StartRagdoll(Tracked& t, void* sk)
         t.rag.AddBlast(blast, u);
     }
     t.origin0 = E_origin(t.human);
-    ++g_stats.started;
+    t.sequence = ++g_stats.started;
+    if (!g_verbose) return;
     GameWorld bw;
     bw.self = t.human;
+    const auto& bodies = t.rag.Bodies();
+    const auto fwd = t.rag.ChestForward();
+    t.startForward = rd::Norm({fwd.x, 0, fwd.z});
+    t.startHipY = bodies[rd::Pelvis].x.y;
+    t.minHeadGap = bodies[rd::Head].x.y - t.startHipY;
+    t.peakBackSpeed = std::max(0.0, -rd::Dot(bodies[rd::Pelvis].v, t.startForward));
     int behindSeg = -1, behind = t.rag.StartBehind(&bw, &behindSeg); // LOG F: limb starting inside/through geometry
     VLog("ragdoll start h=%p anim=%s nodes=%d floorY=%.3f dt1=%.3fs active=%d tracked=%zu zone=%s "
                "push=(%.2f,%.2f) sev=%.2f blend=%.1fm/s rest=%d crit=%d dmg=%d startBehind=%d(seg %d) "
-               "yaw entity pre/die/start %.0f/%.0f/%.0f bodyRel die/start %.0f/%.0f blast=(%.2f,%.2f,%.2f)",
+               "yaw entity pre/die/start %.0f/%.0f/%.0f bodyRel die/start %.0f/%.0f blast=(%.2f,%.2f,%.2f) "
+               "fatigue=%.2f persistence=%.2f startPitchRadS=%.3f startYawRadS=%.3f",
                t.human, PrimaryAnimName(t.human), t.n, t.floorY, dt1, ActiveCount(), g_tracked.size(),
                kZone[int(zone)], push.x, push.z, severity, t.rag.BlendSpeed(), t.rag.StartedAtRest(), crit, hitDmg, behind,
-               behindSeg, t.entYawPre, t.entYawDie, EntityYaw(t.human), t.relYawDie, BodyRelYaw(t.human), blast.x, blast.y, blast.z);
+               behindSeg, t.entYawPre, t.entYawDie, EntityYaw(t.human), t.relYawDie, BodyRelYaw(t.human), blast.x, blast.y, blast.z,
+               params.staggerFatigue, params.profile.persistence, t.rag.StartPitch(), t.rag.StartYaw());
 }
 
 // One log line with the contact planes (normal|d|mask) of a ragdoll, for blow-up forensics (LOG F)
@@ -1401,8 +1459,8 @@ void LogPlanes(const char* tag, const void* h, const rd::Ragdoll& rag)
     char buf[2048];
     int len = 0;
     for (const rd::ContactPlane& pl : rag.Planes()) {
-        int w = std::snprintf(buf + len, sizeof(buf) - len, " (%.2f,%.2f,%.2f|%.2f|%llx)", pl.n.x, pl.n.y, pl.n.z, pl.d,
-                              (unsigned long long)pl.shapeMask);
+        int w = std::snprintf(buf + len, sizeof(buf) - len, " (%.2f,%.2f,%.2f|%.2f|%llx%s)", pl.n.x, pl.n.y, pl.n.z, pl.d,
+                              (unsigned long long)pl.shapeMask, pl.dynamic ? "|dynamic" : "");
         if (w < 0 || w >= int(sizeof(buf)) - len) break; // truncated: stop before the end (no overrun)
         len += w;
     }
@@ -1445,7 +1503,8 @@ void UpdateTransformsPost(DK2ML_Regs* regs, void*)
     case Tracked::Capture0:
         t->pose0.resize(t->n);
         WorldPose(t->human, sk, t->n, t->pose0.data(), &t->trDie);
-        // review: if the entity has already turned here, the game shows the turned body for 1-2 frames (a flicker)
+        // An uninitialized rig (e.g. joining a replay) has no usable previous pose.
+        if (t->displayedPose.empty()) t->displayedPose = t->pose0;
         VLog("capture0 h=%p entity yaw die %.0f now %.0f", t->human, t->entYawDie, EntityYaw(t->human));
         t->time0 = GameTimeMs();
         t->state = Tracked::Capture1;
@@ -1475,7 +1534,7 @@ void UpdateTransformsPost(DK2ML_Regs* regs, void*)
         others.clear();
         {
             const rd::V3 me = t->rag.Bodies()[rd::Pelvis].x;
-            std::pair<double, const Tracked*> closest[4];
+            std::pair<double, Tracked*> closest[4];
             int nNear = 0;
             for (const auto& o : g_tracked) {
                 if (o.get() == t || o->state != Tracked::Simulating || !o->rag.Active() || o->rag.Failed()) {
@@ -1493,13 +1552,24 @@ void UpdateTransformsPost(DK2ML_Regs* regs, void*)
                     if (d < closest[worst].first) closest[worst] = {d, o.get()};
                 }
             }
-            for (int k = 0; k < nNear; ++k) closest[k].second->rag.AppendWorldCapsules(others);
+            for (int k = 0; k < nNear; ++k) {
+                Tracked& other = *closest[k].second;
+                // Consistent pair ownership regardless of skeleton update order.
+                if (closest[k].first < 2.5 && t->sequence > other.sequence &&
+                    t->rag.ExchangeMomentum(other.rag, g_frameDtMs / 1000.0)) ++t->exchanges;
+                other.rag.AppendWorldCapsules(others);
+            }
             g_stats.maxNeighbours = std::max(g_stats.maxNeighbours, nNear);
         }
         t->rag.Step(g_frameDtMs / 1000.0, &world, others.empty() ? nullptr : &others);
         QueryPerformanceCounter(&b);
         QueryPerformanceFrequency(&f);
         double us = double(b.QuadPart - a.QuadPart) * 1e6 / double(f.QuadPart);
+        if (us >= 1500) {
+            VLog("slow step h=%p totalUs=%.0f rayUs=%.0f rays=%d planes=%zu neighbours=%zu dtMs=%d",
+                 t->human, us, world.rayTicks * 1e6 / double(f.QuadPart), world.rays,
+                 t->rag.Planes().size(), others.size() / rd::kSegCount, g_frameDtMs);
+        }
         t->sumUs += us;
         if (us > t->maxUs) {
             t->maxUs = us;
@@ -1511,18 +1581,43 @@ void UpdateTransformsPost(DK2ML_Regs* regs, void*)
         g_stats.maxUs = std::fmax(g_stats.maxUs, us);
         g_stats.raysThisFrame += world.rays;
         t->rays += world.rays;
-        int worst = -1;
-        double lim = t->rag.MaxLimitViolation(&worst) * 57.29578;
-        if (lim > t->maxLimitDeg) {
-            t->maxLimitDeg = lim;
-            t->maxLimitSeg = worst; // child segment of the joint
-        }
-        for (int s = rd::UpperArmL; s < rd::kSegCount; ++s) {
-            const rd::Body& b = t->rag.Bodies()[s];
-            double roll = std::fabs(rd::Dot(b.omega, rd::Rotate(b.q, {0, 1, 0})));
-            if (roll > t->maxRoll) {
-                t->maxRoll = roll;
-                t->maxRollSeg = s;
+        if (g_verbose) {
+            // Record the launch before mission end can discard the sleep summary.
+            if (t->launchMs < 400) {
+                const auto& bodies = t->rag.Bodies();
+                const auto& hip = bodies[rd::Pelvis];
+                t->minHeadGap = std::min(t->minHeadGap, bodies[rd::Head].x.y - hip.x.y);
+                t->peakRise = std::max(t->peakRise, hip.x.y - t->startHipY);
+                t->peakBackSpeed = std::max(t->peakBackSpeed, -rd::Dot(hip.v, t->startForward));
+                t->launchMs += std::min(50, g_frameDtMs);
+                if (t->launchMs >= 400)
+                    VLog("launch h=%p ms=%d minHeadAboveHip=%.3fm hipRise=%.3fm peakBackSpeed=%.2fm/s",
+                         t->human, t->launchMs, t->minHeadGap, t->peakRise, t->peakBackSpeed);
+            }
+            t->reachedSurface |= t->rag.Supported();
+            if (t->turnMs < 1000) {
+                const int ms = std::min({50, g_frameDtMs, 1000 - t->turnMs});
+                t->turnMs += ms;
+                t->turn += t->rag.TorsoYawRate() * ms * 0.001;
+                t->peakTurn = std::max(t->peakTurn, std::abs(t->turn));
+                if (t->turnMs >= 1000)
+                    VLog("turn h=%p peakTurnDeg=%.1f supportTurnDeg=%.1f gripTurnDeg=%.1f pivotRelease=%d",
+                         t->human, t->peakTurn * 57.29578, t->rag.SupportTurn() * 57.29578,
+                         t->rag.GripTurn() * 57.29578, t->rag.PivotRelease());
+            }
+            int worst = -1;
+            double lim = t->rag.MaxLimitViolation(&worst) * 57.29578;
+            if (lim > t->maxLimitDeg) {
+                t->maxLimitDeg = lim;
+                t->maxLimitSeg = worst; // child segment of the joint
+            }
+            for (int s = rd::UpperArmL; s < rd::kSegCount; ++s) {
+                const rd::Body& b = t->rag.Bodies()[s];
+                double roll = std::fabs(rd::Dot(b.omega, rd::Rotate(b.q, {0, 1, 0})));
+                if (roll > t->maxRoll) {
+                    t->maxRoll = roll;
+                    t->maxRollSeg = s;
+                }
             }
         }
     }
@@ -1530,10 +1625,10 @@ void UpdateTransformsPost(DK2ML_Regs* regs, void*)
         int seg = -1;
         double val = 0;
         const char* why = t->rag.FailReason(&seg, &val);
-        g_api->Log("ragdoll failed h=%p after %dms (%s seg %d value %.1f, zone %s, startedAtRest %d, planes %zu, spinClamps %d): back to "
+        g_api->Log("ragdoll failed h=%p after %dms (%s seg %d value %.1f, zone %s, startedAtRest %d, planes %zu, spinClamps %d, remoteDrops %d, retries %d): back to "
                    "the death animation",
                    t->human, GameTimeMs() - t->startMs, why, seg, val, kZone[int(t->rag.HitZone())], t->rag.StartedAtRest(),
-                   t->rag.Planes().size(), t->rag.SpinClamps());
+                   t->rag.Planes().size(), t->rag.SpinClamps(), t->rag.RemoteDrops(), t->rag.ContactRetries());
         LogPlanes("ragdoll failed", t->human, t->rag);
         ++g_stats.failed;
         Release(am);
@@ -1541,6 +1636,14 @@ void UpdateTransformsPost(DK2ML_Regs* regs, void*)
     }
     if (t->rag.Asleep() && !t->sleepLogged) {
         t->sleepLogged = true;
+        VLog("recovery h=%p steps=%d surfaceReach=%d low=%d knee=%d slide=%.2f exchanges=%d peakLeanTargetDeg=%.1f "
+             "initialTip=%d tipCleared=%d strongRecoil=%d yieldLeg=%d remoteDrops=%d retries=%d sideReach=%d "
+             "braceArm=%d shieldArm=%d deskFold=%d wallSit=%d gripTurnDeg=%.1f pivotRelease=%d",
+             t->human, t->rag.RecoverySteps(), t->reachedSurface, t->rag.LowStart(), t->rag.KneelingLeg(),
+             t->rag.WallSlide(), t->exchanges, t->rag.PeakLean() * 57.29578,
+             t->rag.InitialTip(), t->rag.TipCleared(), t->rag.StrongRecoil(), t->rag.YieldingLeg(), t->rag.RemoteDrops(),
+             t->rag.ContactRetries(), t->rag.SideReach(), t->rag.BraceArm(), t->rag.ShieldArm(),
+             t->rag.DeskFold(), t->rag.WallSit(), t->rag.GripTurn() * 57.29578, t->rag.PivotRelease());
         Vec3 o = E_origin(t->human);
         const rd::Body& pelvis = t->rag.Bodies()[rd::Pelvis];
         double drift = std::hypot(pelvis.x.x - o.x, pelvis.x.z - o.z);
@@ -1601,14 +1704,10 @@ int TakeDamagePre(DK2ML_Regs* regs, void*)
     int now = GameTimeMs();
     int type = D_type(d);
     bool explosive = type == DmgGrenade.Get() || type == DmgExplosive.Get();
-    LastHit* rec = FindHit(h);
-    if (!rec && g_lastHitCount < 128) {
-        rec = &g_lastHits[g_lastHitCount++];
-    }
-    if (rec) {
-        *rec = {h, now, explosive, D_fromPos(d), D_hitPos(d), D_damage(d), D_force(d), D_crit(d), type == DmgExplosive.Get()};
-    }
+    g_lastHits[h] = {h, now, explosive, D_fromPos(d), D_hitPos(d), D_damage(d), D_force(d), D_crit(d),
+                     type == DmgExplosive.Get()};
     QueueFlinch(h, d, explosive);
+    if (!g_verbose) return DK2ML_CALL_ORIGINAL;
 
     const void* w = D_weapon(d);
     const char* wname = w ? HS_str(static_cast<const char*>(w) + EQ_name.Offset()) : nullptr;
@@ -1642,23 +1741,27 @@ void OnDie(void* h, float entYawPre)
     int now = GameTimeMs();
     LastHit* rec = FindHit(h);
     Vec3 o = E_origin(h);
-    Vec3 pelvisW = o;
-    if (void* sk = SkeletonOf(h)) {
-        int p = FindNode(sk, "Bip001 Pelvis");
-        if (p >= 0) {
-            pelvisW = rd::TransformPoint(EntityTr(h), N_global(NodeAt(sk, p)).Translation());
+    float floorD = -1;
+    Vec3 floorHit{};
+    if (g_verbose || !std::isfinite(o.y)) {
+        Vec3 pelvisW = o;
+        if (void* sk = SkeletonOf(h)) {
+            int p = FindNode(sk, "Bip001 Pelvis");
+            if (p >= 0) {
+                pelvisW = rd::TransformPoint(EntityTr(h), N_global(NodeAt(sk, p)).Translation());
+            }
         }
+        Vec3 wallHit{};
+        floorD = Ray(h, pelvisW, {0, -1, 0}, 3.0f, &floorHit);
+        Vec3 fwd = E_forward(h);
+        float wallD = g_verbose ? Ray(h, pelvisW, fwd, 3.0f, &wallHit) : -1;
+        VLog("die h=%p t=%d sinceMissionStart=%dms hp=%.1f anim=%s sinceLastHit=%dms explosive=%d "
+                   "fromPos=(%.3f,%.3f,%.3f) pelvis=(%.3f,%.3f,%.3f) floorRay=%.3f rayHitY=%.3f originY=%.3f wallRay(fwd)=%.3f",
+                   h, now, now - g_missionStartMs, E_health(h), PrimaryAnimName(h), rec ? now - rec->timeMs : -1,
+                   rec ? rec->explosive : 0, rec ? rec->fromPos.x : 0.f, rec ? rec->fromPos.y : 0.f,
+                   rec ? rec->fromPos.z : 0.f, pelvisW.x, pelvisW.y, pelvisW.z, floorD, floorD >= 0 ? floorHit.y : 0.f,
+                   o.y, wallD);
     }
-    Vec3 floorHit{}, wallHit{};
-    float floorD = Ray(h, pelvisW, {0, -1, 0}, 3.0f, &floorHit);
-    Vec3 fwd = E_forward(h);
-    float wallD = Ray(h, pelvisW, fwd, 3.0f, &wallHit);
-    VLog("die h=%p t=%d sinceMissionStart=%dms hp=%.1f anim=%s sinceLastHit=%dms explosive=%d "
-               "fromPos=(%.3f,%.3f,%.3f) pelvis=(%.3f,%.3f,%.3f) floorRay=%.3f rayHitY=%.3f originY=%.3f wallRay(fwd)=%.3f",
-               h, now, now - g_missionStartMs, E_health(h), PrimaryAnimName(h), rec ? now - rec->timeMs : -1,
-               rec ? rec->explosive : 0, rec ? rec->fromPos.x : 0.f, rec ? rec->fromPos.y : 0.f,
-               rec ? rec->fromPos.z : 0.f, pelvisW.x, pelvisW.y, pelvisW.z, floorD, floorD >= 0 ? floorHit.y : 0.f,
-               o.y, wallD);
 
     if (g_enabled && IsDead(h) && !FindTracked(EC_animMgr(h))) {
         void* sk = SkeletonOf(h);
@@ -1683,6 +1786,12 @@ void OnDie(void* h, float entYawPre)
             g_api->Log("ragdoll skipped h=%p: bone '%s' not found", h, missing);
             ++g_stats.skipped;
         } else {
+            t->displayedPose.resize(t->n);
+            WorldPose(h, sk, t->n, t->displayedPose.data(), &t->trDie);
+            if (!rd::ValidStartPose(t->map, t->displayedPose)) {
+                VLog("handoff h=%p no previous pose, using first capture", h);
+                t->displayedPose.clear();
+            }
             if (g_tracked.size() >= kMaxTracked) { // the oldest corpse goes back to its animated pose
                 VLog("ragdoll evict h=%p (more than %zu tracked)", g_tracked.front()->human, kMaxTracked);
                 g_tracked.erase(g_tracked.begin());
@@ -1804,9 +1913,10 @@ void ShadowFrame()
             std::uniform_real_distribution<double> u(0, 1);
             double a = u(rng) * 6.2831853;
             rd::V3 push{std::cos(a), 0, std::sin(a)};
-            // like the real mix (LOG D): crit one-shots are limp (~80%), the rest roll the zone weights
-            rd::Zone zone = u(rng) < 0.8 ? rd::Zone::Cns
-                                         : rd::PickZone(u(rng), rd::ZoneWeights{g_wCns, g_wTorso, g_wLegs}, push, s.rag.LeftDir());
+            // Simulate a squad with about 80% critical kills, using the normal reaction settings.
+            const bool critical = u(rng) < 0.8;
+            rd::Zone zone = rd::PickZone(u(rng), {g_wCns, g_wTorso, g_wLegs}, push, s.rag.LeftDir(),
+                                         critical, g_critLimpPercent);
             s.rag.SetHit(zone, push, 1.0, u(rng) < g_clutchChance);
             GameWorld bw;
             bw.self = s.human;
@@ -1964,18 +2074,29 @@ void OnFrame(const DK2ML_Event*, void*)
     if (!g_flinch && !g_stumble && !g_stagger && !g_flinchers.empty()) {
         g_flinchers.clear(); // the next pose update is the game's own
     }
-    if (g_tracked.empty()) {
-        return;
+    if (g_tracked.empty() && g_flinchers.empty() && g_lastHits.empty()) return;
+
+    // One snapshot for cleanup only. Hooks still validate membership immediately before dereferencing.
+    static std::vector<const void*> humans;
+    humans.clear();
+    const uint8_t* list = typeList.Address();
+    for (void* n = LL_next(list); n && n != LL_head(list) && humans.size() < 10000; n = LL_next(n))
+        humans.push_back(LL_owner(n));
+    std::sort(humans.begin(), humans.end(), std::less<const void*>{});
+    auto missing = [](const void* h) {
+        return !std::binary_search(humans.begin(), humans.end(), h, std::less<const void*>{});
+    };
+    auto stale = [&](const auto& t) { return missing(t->human) || EC_animMgr(t->human) != t->animMgr; };
+    g_tracked.erase(std::remove_if(g_tracked.begin(), g_tracked.end(), stale), g_tracked.end());
+    g_flinchers.erase(std::remove_if(g_flinchers.begin(), g_flinchers.end(), stale), g_flinchers.end());
+    const int now = GameTimeMs();
+    for (auto it = g_lastHits.begin(); it != g_lastHits.end();) {
+        const auto age = int64_t(now) - it->second.timeMs;
+        if (age < 0 || age > 1000 || missing(it->first)) it = g_lastHits.erase(it);
+        else ++it;
     }
-    // drop tracked humans that no longer exist (destroyed corpses): walk the game's human list once per frame
-    for (size_t i = 0; i < g_tracked.size();) {
-        if (HumanInList(g_tracked[i]->human)) {
-            ++i;
-        } else {
-            VLog("ragdoll release h=%p: no longer in the human list (despawned)", g_tracked[i]->human);
-            g_tracked.erase(g_tracked.begin() + i);
-        }
-    }
+    // Lowered in the menu: let fresh falls finish before freezing them.
+    while (ActiveCount() > g_maxActive && FreezeOneSettled()) {}
 }
 
 void OnStateChanged(const DK2ML_Event* e, void*)
@@ -2092,7 +2213,8 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo*)
         return 2;
     }
     AddOptions();
-    api->Log("ready: M7 stagger %d + M6 stumble %d (duck %.2f) + M3b flinch %d (strength %.2f, fallback %dms) + crit=limp + fix E + M4b clutch + M4a catchfall + M2c + M3a, game version %u, enabled %d, max simulating %d, hitImpulse "
+    api->Log("Euphoria " DK2_MOD_VERSION " M45 adaptive=%d critLimpPercent=%d", int(g_adaptive), g_critLimpPercent);
+    api->Log("ready: M7 stagger %d + M6 stumble %d (duck %.2f) + M3b flinch %d (strength %.2f, fallback %dms) + fix E + M4b clutch + M4a catchfall + M2c + M3a, game version %u, enabled %d, max simulating %d, hitImpulse "
              "%.2f, zones cns/torso/legs %.2f/%.2f/%.2f, softLimitK %.0f, catchFall %d, clutchChance %.2f, blastForce %.2f",
              g_stagger ? 1 : 0, g_stumble ? 1 : 0, g_duckChance, g_flinch ? 1 : 0, g_flinchStrength, g_flinchFallbackMs, api->GetGameVersion(), g_enabled ? 1 : 0, g_maxActive, g_hitImpulse, g_wCns, g_wTorso, g_wLegs, g_softLimitK,
              g_catchFall ? 1 : 0, g_clutchChance, g_blastForce);

@@ -322,6 +322,7 @@ Result Run(const Scenario& sc, const char* csvDir)
     pose1 = posed(sc.tiltPerFrame, sc.yaw);
 
     RagdollParams params;
+    if (std::getenv("RD_ADAPTIVE")) params.profile = MotionProfile::For(19);
     params.massKg = 80 * sc.scale * sc.scale * sc.scale;
     if (sc.hitImpulse >= 0) params.hitImpulse = sc.hitImpulse;
     params.catchFall = sc.catchFall;
@@ -748,8 +749,671 @@ bool CheckAddBlast()
     return ok;
 }
 
+// A rapidly pitching animation can contribute enough angular momentum to
+// invert a body at handoff even when every segment passes the speed checks.
+static bool LaunchChecks()
+{
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    for (int fps : {30, 60, 144}) for (float yaw : {0.f, 1.4f, -2.7f}) {
+        const double dt = 1.0 / fps;
+        const auto facing = RotationAxisAngle({0, 1, 0}, yaw);
+        for (double pitch : {-6.0, 2.0, 9.0}) {
+            const auto prev = Mul(Translate({0, 1, float(1.5 * dt)}),
+                Mul(RotationAxisAngle({1, 0, 0}, float(pitch * dt)), Translate({0, float(-1 - 1.5 * dt), 0})));
+            std::vector<Mat34> a, b;
+            for (const auto& bone : bind) {
+                a.push_back(Mul(facing, Mul(prev, bone)));
+                b.push_back(Mul(facing, bone));
+            }
+            Ragdoll raw, saved;
+            RagdollParams p;
+            p.profile = MotionProfile::For(19);
+            const int n = int(bind.size());
+            if (!raw.Init(MakeMap(), n, bind.data(), a.data(), b.data(), dt, 0, p) ||
+                !saved.Init(MakeMap(), n, bind.data(), a.data(), b.data(), dt, 0, p, b.data())) return false;
+            if (saved.StartedAtRest() || std::abs(saved.StartPitch() - pitch) > 0.2) return false;
+            V3 delta{};
+            const V3 correction = raw.Bodies()[Pelvis].omega - saved.Bodies()[Pelvis].omega;
+            for (int s = 0; s < kSegCount; ++s) {
+                const Body& x = raw.Bodies()[s];
+                const Body& y = saved.Bodies()[s];
+                delta += (x.v - y.v) * (1 / x.invMass);
+                if (Len(x.x - y.x) > 1e-8 || Len(x.omega - y.omega - correction) > 1e-8) return false;
+                if (pitch < 3.5 && (Len(x.v - y.v) > 1e-8 || Len(correction) > 1e-8)) return false;
+            }
+            if (Len(delta) > 1e-6) return false;
+            if (pitch < 3.5) continue;
+            if (Len(correction) < 5.0) return false;
+            PlanesWorld world;
+            saved.SetHit(Zone::Torso, -saved.ChestForward(), 0.2);
+            for (int f = 1; f <= 9 * fps && saved.Running(); ++f) {
+                saved.Step(dt, &world);
+                const auto& bodies = saved.Bodies();
+                if (f * dt <= 0.4 && bodies[Head].x.y < bodies[Pelvis].x.y - 0.30) return false;
+            }
+            if (!saved.Asleep() || saved.Failed() || saved.TimedOut()) return false;
+        }
+    }
+    return true;
+}
+
+// Compare the same moving pose with and without saved-pose spin control.
+// Then let a fast turn carry the wrist into a fixed wall or desk.
+static bool YawChecks()
+{
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    const int n = int(bind.size());
+    RagdollParams p;
+    p.profile = MotionProfile::For(11);
+    for (int fps : {30, 60, 144}) for (bool desk : {false, true}) {
+        const double dt = 1.0 / fps;
+        const double angle = desk ? -0.3 : 0.3;
+        const V3 v{std::sin(angle), 0, std::cos(angle)};
+        for (double rate : {-6.0, -1.0, 1.0, 6.0}) {
+            auto before = bind;
+            const auto prev = Mul(Translate({float(-v.x * dt), 0, float(-v.z * dt)}),
+                                  RotationAxisAngle({0, 1, 0}, float(-rate * dt)));
+            for (auto& bone : before) bone = Mul(prev, bone);
+            Ragdoll raw, saved;
+            if (!raw.Init(MakeMap(), n, bind.data(), before.data(), bind.data(), dt, 0, p) ||
+                !saved.Init(MakeMap(), n, bind.data(), before.data(), bind.data(), dt, 0, p, bind.data())) return false;
+            if (saved.StartedAtRest() || std::abs(saved.StartYaw() - rate) > 0.2) return false;
+            const V3 correction{0, saved.StartYaw() - std::clamp(saved.StartYaw(), -1.6, 1.6), 0};
+            V3 delta{};
+            for (int s = 0; s < kSegCount; ++s) {
+                const Body& x = raw.Bodies()[s];
+                const Body& y = saved.Bodies()[s];
+                delta += (x.v - y.v) * (1 / x.invMass);
+                if (Len(x.x - y.x) > 1e-8 || Len(x.omega - y.omega - correction) > 1e-8) return false;
+                if (std::abs(rate) < 1.6 && Len(x.v - y.v) > 1e-8) return false;
+            }
+            if (Len(delta) > 1e-6) return false;
+            if (rate != 6.0) continue;
+
+            PlanesWorld world;
+            world.boxesDynamic = false;
+            if (desk) world.boxes = {{{-0.18, 0, 0.38}, {2, 0.9, 1}}};
+            else world.boxes = {{{-2, 0, 0.45}, {2, 2, 0.55}}};
+            saved.SetHit(Zone::Torso, Norm(v), 0.15, false);
+            double turn = 0, peak = 0;
+            bool held = false;
+            for (int f = 0; f < 9 * fps && saved.Running(); ++f) {
+                saved.Step(dt, &world);
+                held |= saved.Gripping();
+                if (f < fps) {
+                    turn += saved.TorsoYawRate() * dt;
+                    peak = std::max(peak, std::abs(turn));
+                }
+            }
+            std::printf("yaw: %s %d Hz peak=%.1f grip=%.1f release=%d\n", desk ? "desk" : "wall",
+                        fps, peak * 57.29578, saved.GripTurn() * 57.29578, saved.PivotRelease());
+            if (!held || saved.Supported() || !saved.Asleep() || saved.TimedOut() || saved.Failed()) return false;
+            if (std::abs(saved.GripTurn()) > 0.8 || peak > (desk ? 2.6 : 1.6)) return false;
+            if (desk && fps == 60 && !saved.PivotRelease()) return false;
+        }
+    }
+    return true;
+}
+
+// A death clip can move and turn the whole skeleton during the two velocity samples.
+static bool HandoffCheck()
+{
+    const BoneMap map = MakeMap();
+    const int n = int(kBones.size());
+    std::vector<Mat34> bind, saved, a, b, out(n);
+    const Mat34 tr = Mul(Translate({6, 0, -4}), RotationAxisAngle({0, 1, 0}, 1.2f));
+    for (const auto& bone : kBones) {
+        bind.push_back(Translate(bone.pos));
+        saved.push_back(Mul(tr, bind.back()));
+        a.push_back(Mul(Translate({6.3f, 0, -4}), bind.back()));
+        b.push_back(Mul(Translate({6.31f, 0, -4}), Mul(RotationAxisAngle({0, 1, 0}, 0.01f), bind.back())));
+    }
+    if (!ValidStartPose(map, saved) || ValidStartPose(map, out)) return false;
+    Ragdoll animated, anchored;
+    if (!animated.Init(map, n, bind.data(), a.data(), b.data(), 0.01, 0, {}) ||
+        !anchored.Init(map, n, bind.data(), a.data(), b.data(), 0.01, 0, {}, saved.data())) return false;
+    bool driven[256]{};
+    anchored.BoneWorld(out.data(), driven);
+    double error = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!driven[i]) continue;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c) error = std::max(error, double(std::abs(out[i].m[r][c] - saved[i].m[r][c])));
+    }
+    if (error > 1e-4 || anchored.StartedAtRest() || anchored.BlendSpeed() < 0.5) return false;
+    for (int i = 0; i < kSegCount; ++i) {
+        const auto& x = animated.Bodies()[i];
+        const auto& y = anchored.Bodies()[i];
+        if (Len(x.v - y.v) > 1e-4 || Len(x.omega - y.omega) > 1e-4) return false;
+    }
+    for (auto& m : a) m = Mul(Translate({2, 0, 0}), m);
+    if (!anchored.Init(map, n, bind.data(), a.data(), b.data(), 0.01, 0, {}, saved.data()) ||
+        !anchored.StartedAtRest()) return false;
+    std::printf("handoff: saved pose error %.8f, motion and discontinuity checks passed\n", error);
+    return true;
+}
+
+// Exercise controller decisions and the resulting movement with the same XPBD solver as the DLL.
+static bool AdaptiveChecks()
+{
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    bool ok = true;
+    for (int fps : {30, 60, 120}) {
+        enum Case { Forward, Wall, Moving, Rear, Limp, CatchOff, Clutch, Legacy, Desk, Side, MovableSide };
+        for (Case scenario : {Forward, Wall, Moving, Rear, Limp, CatchOff, Clutch, Legacy, Desk, Side, MovableSide}) {
+            const double dt = 1.0 / fps;
+            RagdollParams p;
+            if (scenario != Legacy) p.profile = MotionProfile::For(19);
+            p.catchFall = scenario != CatchOff;
+            PlanesWorld world;
+            if (scenario == Wall || scenario == Moving || scenario == Limp || scenario == CatchOff || scenario == Clutch)
+                world.boxes.push_back({{-2, 0, 0.43}, {2, 2, 0.55}});
+            if (scenario == Desk) world.boxes.push_back({{-2, 0, 0.38}, {2, 0.9, 1.0}});
+            const bool side = scenario == Side || scenario == MovableSide;
+            world.boxesDynamic = scenario == Moving || scenario == MovableSide;
+            const bool rear = scenario == Rear;
+            std::vector<Mat34> before = bind;
+            for (auto& b : before) b = Mul(Translate({0, 0, float((rear ? 0.85 : -0.85) * dt)}), b);
+            Ragdoll rag;
+            if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), before.data(), bind.data(), dt, 0, p)) return false;
+            rag.SetHit(scenario == Limp ? Zone::Cns : Zone::Torso, {0, 0, rear ? -1.0 : 1.0}, side ? 0.1 : 0.5, side || scenario == Clutch);
+            bool support = false, grip = false, contact = false;
+            double wrist = 0, stride = 0;
+            for (int frame = 0; frame < fps * 9 && rag.Running(); ++frame) {
+                if (side && frame == fps / 4) world.boxes.push_back({{0.49, 0, -1}, {0.59, 2, 3}});
+                rag.Step(dt, &world);
+                support |= rag.Supported();
+                grip |= rag.Gripping();
+                auto end = [&](Seg s) { return rag.Bodies()[s].WorldPoint(rag.Capsules()[s].b); };
+                if (rag.Supported()) {
+                    if (rag.SupportArm() == rag.ClutchArm()) return false;
+                    V3 hand = end(Seg(rag.SupportArm() + 1));
+                    wrist = std::max(wrist, hand.z);
+                    // Include the wrist contact sphere (4 cm radius).
+                    if (scenario == Desk) contact |= hand.z >= 0.38 && hand.z <= 1 && std::abs(hand.y - 0.94) < 0.01;
+                    else if (side) contact |= std::abs(hand.x - 0.45) < 0.01;
+                    else contact |= std::abs(hand.z - 0.39) < 0.01;
+                }
+                if (frame < fps / 3) stride = std::max(stride, std::fabs(end(CalfL).z - end(CalfR).z));
+            }
+            bool pass = !rag.TimedOut() && rag.Asleep() && !rag.Failed() && !rag.Supported() && rag.RecoverySteps() <= 2;
+            if (scenario == Wall || scenario == Clutch || scenario == Desk) pass &= support && grip && contact;
+            else if (scenario == Side) pass &= rag.SideReach() && support && grip && contact;
+            else pass &= !support;
+            if (scenario == Forward || scenario == Clutch) pass &= rag.RecoverySteps() > 0 && stride > 0.04 && rag.Reached();
+            if (scenario == Rear) pass &= rag.Reached();
+            if (scenario == Limp || scenario == Legacy) pass &= rag.RecoverySteps() == 0;
+            if (scenario == Limp || scenario == CatchOff) pass &= !rag.Reached();
+            std::printf("adaptive %d Hz case %d: %s steps %d spread %.3f wrist %.3f support %d grip %d reach %d timeout %d\n",
+                        fps, scenario, pass ? "PASS" : "FAIL", rag.RecoverySteps(), stride, wrist, support, grip,
+                        rag.Reached(), rag.TimedOut());
+            ok &= pass;
+        }
+    }
+    return ok;
+}
+
+// M24–M29. Observe actual body motion as well as controller decisions.
+static bool ReactionChecks()
+{
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    auto start = [&](Ragdoll& rag, V3 offset, V3 velocity, bool adaptive = true) {
+        std::vector<Mat34> pose, before;
+        for (const auto& b : bind) {
+            auto position = [&](V3 v) { return Mul(Translate({float(v.x), float(v.y), float(v.z)}), b); };
+            pose.push_back(position(offset));
+            before.push_back(position(offset - velocity * (1.0 / 60)));
+        }
+        RagdollParams p;
+        if (adaptive) p.profile = MotionProfile::For(19);
+        return rag.Init(MakeMap(), int(bind.size()), bind.data(), before.data(), pose.data(), 1.0 / 60, 0, p);
+    };
+    bool ok = true;
+    for (int fps : {30, 60, 120}) {
+        enum Trial { Slow, Diagonal, Low, Wall, Vanish, Run };
+        for (Trial trial : {Slow, Diagonal, Low, Wall, Vanish, Run}) {
+            PlanesWorld world;
+            world.boxesDynamic = false;
+            if (trial == Wall || trial == Vanish) world.boxes.push_back({{-2,0,0.43}, {2,2,0.55}});
+            const V3 v = trial == Slow ? V3{} : trial == Diagonal ? V3{0.64,0,0.64} :
+                         trial == Run ? V3{0,0,1.6} : V3{0,0,0.85};
+            Ragdoll rag;
+            if (!start(rag, {}, v)) return false;
+            rag.SetHit(Zone::Torso, Norm(v), 0.5);
+            if (trial == Low) {
+                // Rotate the entire body about the pelvis into a low, horizontal starting posture.
+                std::vector<Mat34> low;
+                Mat34 turn = Mul(Translate({0,0.44f,0}), Mul(RotationAxisAngle({1,0,0},1.25f), Translate({0,-0.95f,0})));
+                for (const auto& b : bind) low.push_back(Mul(turn,b));
+                RagdollParams p;
+                p.profile = MotionProfile::For(19);
+                if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), low.data(), low.data(), 1.0/60, 0, p)) return false;
+                rag.SetHit(Zone::Torso, {0,0,1}, 1);
+            }
+            double tuck = 0, roll = 0, kneeHeight = 2, lostAt = -1, release = -1;
+            for (int frame = 0; frame < 9*fps && rag.Running(); ++frame) {
+                const double t = double(frame) / fps;
+                rag.Step(1.0 / fps, &world);
+                tuck = std::max(tuck, rag.HeadTuck());
+                roll = std::max(roll, std::abs(rag.ShoulderRoll()));
+                if (rag.KneelingLeg() >= 0 && t < 1.25 && rag.Bodies()[Chest].x.y > 0.5) {
+                    const int s = rag.KneelingLeg();
+                    kneeHeight = std::min(kneeHeight, rag.Bodies()[s].WorldPoint(rag.Capsules()[s].a).y);
+                }
+                if (trial == Vanish && rag.Supported() && lostAt < 0) {
+                    world.boxes.clear();
+                    lostAt = t;
+                }
+                if (lostAt >= 0 && release < 0 && !rag.Supported()) release = t - lostAt;
+            }
+            bool pass = rag.Asleep() && !rag.Failed() && !rag.TimedOut();
+            if (trial == Slow) pass &= rag.KneelingLeg() >= 0 && kneeHeight < 0.15;
+            if (trial == Diagonal) pass &= roll > 0.05 && tuck > 0.25;
+            if (trial == Low) pass &= rag.LowStart() && rag.RecoverySteps() == 0 && rag.KneelingLeg() < 0;
+            if (trial == Wall) pass &= rag.WallSlide() > 0.03;
+            if (trial == Vanish) pass &= release >= 0 && release < 0.1;
+            if (trial == Run) pass &= rag.RecoverySteps() > 0 && rag.KneelingLeg() < 0;
+            std::printf("motion %d Hz trial %d %s tuck %.2f roll %.2f knee %.3f slide %.3f release %.3f steps %d timeout %d\n",
+                        fps, trial, pass ? "PASS" : "FAIL", tuck, roll, kneeHeight, rag.WallSlide(), release,
+                        rag.RecoverySteps(), rag.TimedOut());
+            ok &= pass;
+        }
+    }
+    Ragdoll a,b;
+    auto momentum = [](const Ragdoll& rag) {
+        V3 total{};
+        for (const Body& body : rag.Bodies()) total += body.v * (1 / body.invMass);
+        return total;
+    };
+    if (!start(a, {}, {0,0,1}) || !start(b, {0,0,0.23}, {})) return false;
+    const V3 before = momentum(a) + momentum(b);
+    const double energy = a.KineticEnergy() + b.KineticEnergy();
+    bool exchange = a.ExchangeMomentum(b, 1.0 / 60) && momentum(b).z > 0 &&
+                    Len(momentum(a) + momentum(b) - before) < 1e-8 && a.KineticEnergy() + b.KineticEnergy() < energy;
+    b.Freeze();
+    exchange &= !a.ExchangeMomentum(b, 1.0 / 60);
+    if (!start(b, {0,0,0.23}, {}, false)) return false;
+    exchange &= !a.ExchangeMomentum(b, 1.0 / 60);
+    if (!start(b, {0,0,0.23}, {0,0,2})) return false;
+    exchange &= !a.ExchangeMomentum(b, 1.0 / 60);
+    std::printf("momentum transfer and exclusions %s\n", exchange ? "PASS" : "FAIL");
+    // Two closing bodies, with each seeing the other as an obstacle as in the game adapter.
+    for (int fps : {30, 60, 120}) {
+        if (!start(a, {}, {0,0,0.8}) || !start(b, {0,0,0.54}, {0,0,-0.8})) return false;
+        a.SetHit(Zone::Torso, {0,0,1}, 0.35);
+        b.SetHit(Zone::Torso, {0,0,-1}, 0.35);
+        PlanesWorld world;
+        std::vector<StaticCapsule> obstacles;
+        int count = 0;
+        for (int frame = 0; frame < 9*fps && (a.Running() || b.Running()); ++frame) {
+            count += a.ExchangeMomentum(b, 1.0 / fps);
+            obstacles.clear();
+            b.AppendWorldCapsules(obstacles);
+            a.Step(1.0 / fps, &world, &obstacles);
+            obstacles.clear();
+            a.AppendWorldCapsules(obstacles);
+            b.Step(1.0 / fps, &world, &obstacles);
+            if (a.Failed() || b.Failed()) break;
+        }
+        bool pass = count > 0 && a.Asleep() && b.Asleep() && !a.TimedOut() && !b.TimedOut();
+        std::printf("pair %d Hz %s exchanges %d failed %d timeout %d\n", fps, pass ? "PASS" : "FAIL",
+                    count, a.Failed() || b.Failed(), a.TimedOut() || b.TimedOut());
+        ok &= pass;
+    }
+    return ok && exchange;
+}
+
+// Walking and stationary starts with one arm occupied. Measure the solved pose
+// separately from the controller's peak lean request.
+static bool WeightTransferChecks()
+{
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    for (int fps : {30, 60, 120}) {
+        const double dt = 1.0 / fps;
+        for (int id : {0, 19}) {
+            enum Start { Standing, Walking, Turning, Pitching };
+            for (Start start : {Standing, Walking, Turning, Pitching}) {
+                const bool walking = start != Standing;
+                RagdollParams p;
+                p.profile = MotionProfile::For(id);
+                std::vector<Mat34> before = bind;
+                if (walking) {
+                    Mat34 previous = Translate({0, 0, float(-0.85 * dt)});
+                    if (start == Turning) previous = Mul(previous, RotationAxisAngle({0, 1, 0}, float(-2 * dt)));
+                    if (start == Pitching) {
+                        // Brief pitch around chest height that subsides while the body is still upright.
+                        const auto turn = RotationAxisAngle({1, 0, 0}, float(-2 * dt));
+                        previous = Mul(previous, Mul(Translate({0, 1.3f, 0}), Mul(turn, Translate({0, -1.3f, 0}))));
+                    }
+                    for (auto& bone : before) bone = Mul(previous, bone);
+                }
+                Ragdoll rag;
+                PlanesWorld world;
+                if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), before.data(), bind.data(), dt, 0, p)) return false;
+                rag.SetHit(Zone::Torso, {0, 0, 1}, 0.1, true);
+                double stride = 0, kneeHeight = 2, shift = 0;
+                for (int f = 1; f <= fps * 9 && rag.Running(); ++f) {
+                    rag.Step(dt, &world);
+                    const auto& b = rag.Bodies();
+                    const int knee = rag.KneelingLeg();
+                    if (knee >= 0 && b[Chest].x.y > 0.5 && f <= fps) {
+                        kneeHeight = std::min(kneeHeight, b[knee].WorldPoint(rag.Capsules()[knee].a).y);
+                    }
+                    if (f <= fps / 3) {
+                        auto foot = [&](Seg s) { return b[s].WorldPoint(rag.Capsules()[s].b); };
+                        stride = std::max(stride, std::abs(foot(CalfL).z - foot(CalfR).z));
+                    }
+                    // In this symmetric forward start the right leg swings or bends first.
+                    if (f == fps / 5) shift = b[Chest].x.x - b[Pelvis].x.x;
+                }
+                bool pass = rag.Asleep() && !rag.TimedOut() && !rag.Failed() && rag.ClutchArm() >= 0 &&
+                            rag.PeakLean() > 0.05 && rag.PeakLean() <= 0.16;
+                if (walking) pass &= rag.RecoverySteps() > 0 && rag.RecoverySteps() <= 2 &&
+                                     rag.KneelingLeg() < 0 && stride > 0.10;
+                else pass &= rag.RecoverySteps() == 0 && kneeHeight < 0.15;
+                if (start == Walking) pass &= shift > 0;
+                if (start == Turning) pass &= !rag.InitialTip();
+                if (start == Pitching) pass &= rag.TipCleared();
+                std::printf("transfer %d Hz profile %d start %d %s stride %.3f knee %.3f shift %.4f lean %.3f\n",
+                            fps, id, int(start), pass ? "PASS" : "FAIL", stride, kneeHeight, shift, rag.PeakLean());
+                if (!pass) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Same walking speed and occupied hand. Only the initial pitch rate changes.
+static bool PitchRecoveryChecks()
+{
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    for (int fps : {30, 60, 120}) {
+        const double dt = 1.0 / fps;
+        for (bool rapid : {false, true}) {
+            auto pitch = RotationAxisAngle({1, 0, 0}, float(-(rapid ? 3.0 : 1.5) * dt));
+            auto pivot = Mul(Translate({0, 0.95f, 0}), Mul(pitch, Translate({0, -0.95f, 0})));
+            std::vector<Mat34> before;
+            for (const auto& bone : bind)
+                before.push_back(Mul(Translate({0, 0, float(-0.85 * dt)}), Mul(pivot, bone)));
+            RagdollParams p;
+            p.profile = MotionProfile::For(19);
+            PlanesWorld world;
+            Ragdoll rag;
+            if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), before.data(), bind.data(), dt, 0, p)) return false;
+            rag.SetHit(Zone::Torso, {0, 0, 1}, 0.1, true);
+            double initial = -1, flex = 0, tone = 1;
+            for (int f = 0; f < 9 * fps && rag.Running(); ++f) {
+                rag.Step(dt, &world);
+                const int leg = rag.YieldingLeg();
+                if (leg < 0 || f >= fps) continue;
+                const Joint& knee = rag.Joints()[leg - 1];
+                const auto& b = rag.Bodies();
+                double angle = HingeAngle(knee, b[knee.a].q, b[knee.b].q);
+                if (initial < 0) initial = std::max(0.0, angle);
+                flex = std::max(flex, angle - initial);
+                double active = rag.Tone(leg == CalfL ? GLegL : GLegR);
+                if (active > tone + 1e-6) return false;
+                tone = active;
+            }
+            std::printf("yield %d flex %.3f tone %.3f\n", rag.YieldingLeg(), flex, tone);
+            bool pass = rag.InitialTip() && rag.Asleep() && !rag.Failed() && !rag.TimedOut();
+            if (rapid) pass &= !rag.TipCleared() && !rag.RecoverySteps() && rag.YieldingLeg() < 0;
+            else pass &= rag.TipCleared() && rag.RecoverySteps() == 1 && rag.PeakLean() > 0.05 &&
+                         rag.YieldingLeg() >= 0 && flex > 0.25 && tone == 0;
+            std::printf("pitch %d Hz rapid %d steps %d %s\n", fps, rapid, rag.RecoverySteps(), pass ? "PASS" : "FAIL");
+            if (!pass) return false;
+        }
+    }
+    return true;
+}
+
+static bool GuardChecks()
+{
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    for (int fps : {30, 60, 120}) for (bool leg : {false, true}) for (int side : {-1, 1}) {
+        RagdollParams p;
+        p.profile = MotionProfile::For(19);
+        Ragdoll rag;
+        PlanesWorld world;
+        const double dt = 1.0 / fps;
+        if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), bind.data(), bind.data(), dt, 0, p)) return false;
+        rag.SetHit(leg ? (side > 0 ? Zone::LegL : Zone::LegR) : Zone::Torso, {-double(side), 0, 0}, 0.1, true);
+        double turn = 0, distance = 1;
+        for (int f = 1; f <= 9 * fps && rag.Running(); ++f) {
+            rag.Step(dt, &world);
+            if (leg && rag.DriveTone(side > 0 ? GLegL : GLegR) != 0) return false;
+            if (f <= fps / 2) distance = std::min(distance, rag.ClutchDist());
+            if (f == fps / 5) {
+                const auto& b = rag.Bodies();
+                const Joint& j = rag.Joints()[Chest - 1];
+                const Q delta = Conj(b[j.a].q) * b[j.b].q * Conj(j.restTarget);
+                turn = -side * (delta.w < 0 ? -delta.y : delta.y);
+            }
+        }
+        if (turn < 0.04 || distance > 0.12 || !rag.Asleep() || rag.TimedOut() || rag.Failed()) {
+            std::printf("guard failed %d Hz leg %d side %d turn %.3f distance %.3f\n", fps, leg, side, turn, distance);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool FatigueChecks()
+{
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    for (int fps : {30, 60, 120}) {
+        const double dt = 1.0 / fps;
+        for (Zone zone : {Zone::Torso, Zone::LegL, Zone::Cns}) {
+            double previousLeg = 2, previousTrunk = 2;
+            V3 fresh{};
+            for (double fatigue : {0.0, 0.5, 1.0}) {
+                RagdollParams p;
+                p.profile = MotionProfile::For(19);
+                p.staggerFatigue = fatigue;
+                PlanesWorld world;
+                Ragdoll rag;
+                if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), bind.data(), bind.data(), dt, 0, p)) return false;
+                rag.SetHit(zone, {0, 0, 1}, 0.1, true);
+                for (int f = 1; f <= 9 * fps && rag.Running(); ++f) {
+                    rag.Step(dt, &world);
+                    if (f == fps / 10) {
+                        const V3 x = rag.Bodies()[Chest].x;
+                        if (fatigue == 0) fresh = x;
+                        else if (Len(x - fresh) > 1e-8) return false;
+                    }
+                    if (zone == Zone::LegL && rag.DriveTone(GLegL) != 0) return false;
+                    if (f == fps / 2) {
+                        const double leg = rag.Tone(GLegR), trunk = rag.Tone(GTrunk);
+                        std::printf("fatigue %.1f zone %d %d Hz leg %.3f trunk %.3f\n", fatigue, int(zone), fps, leg, trunk);
+                        if (zone == Zone::Cns) {
+                            if (leg != 0 || trunk != 0 || rag.ClutchArm() >= 0) return false;
+                        } else if (!(leg < previousLeg && trunk < previousTrunk)) return false;
+                        previousLeg = leg;
+                        previousTrunk = trunk;
+                    }
+                }
+                if (!rag.Asleep() || rag.TimedOut() || rag.Failed()) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// M40–M43. Compare actual motion in addition to controller flags.
+static bool LandingChecks()
+{
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    enum Scenario { Persistent, Brief, Diagonal, Desk, BackWall, Removed, Moving, Disabled, Limp, Clutch };
+    for (int fps : {30, 60, 120}) {
+        for (Scenario trial : {Persistent, Brief, Diagonal, Desk, BackWall, Removed, Moving, Disabled, Limp, Clutch}) {
+            const double dt = 1.0 / fps;
+            RagdollParams p;
+            p.profile = MotionProfile::For(19);
+            p.profile.persistence = trial == Brief ? 0 : 1;
+            p.catchFall = trial != Disabled;
+            const bool rear = trial == BackWall || trial == Removed || trial == Moving;
+            PlanesWorld world;
+            world.boxesDynamic = trial == Moving;
+            if (rear) world.boxes.push_back({{-2, 0, -0.55}, {2, 2, -0.43}});
+            if (trial == Desk) world.boxes.push_back({{-2, 0, 0.38}, {2, 0.90, 1.0}});
+            const V3 v = trial == Diagonal || trial == Clutch ? V3{0.7, 0, 0.7} : V3{0, 0, rear ? -0.85 : 0.85};
+            auto before = bind;
+            for (auto& b : before) b = Mul(Translate({float(-v.x * dt), 0, float(-v.z * dt)}), b);
+            Ragdoll rag;
+            if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), before.data(), bind.data(), dt, 0, p)) return false;
+            rag.SetHit(trial == Limp ? Zone::Cns : Zone::Torso, Norm(v), 0.5, trial == Clutch);
+            double start = -1, angle = 0, extension = 0, wristGap = 2, hip = 2, fold = 0;
+            for (int frame = 1; frame <= 9 * fps && rag.Running(); ++frame) {
+                rag.Step(dt, &world);
+                const double t = frame * dt;
+                const auto& b = rag.Bodies();
+                if (trial == Removed && rag.WallSit()) world.boxes.clear();
+                if (t < 0.8) {
+                    hip = std::min(hip, b[Pelvis].x.y);
+                    fold = std::max(fold, b[Chest].x.z - b[Pelvis].x.z);
+                }
+                if (rag.BraceArm() >= 0) {
+                    if (rag.BraceArm() == rag.ClutchArm() || rag.BraceArm() == rag.ShieldArm()) return false;
+                    const auto& j = rag.Joints()[rag.BraceArm()];
+                    const double flex = HingeAngle(j, b[j.a].q, b[j.b].q);
+                    if (start < 0) { start = t; angle = flex; }
+                    if (t - start <= 0.18) extension = std::max(extension, angle - flex);
+                }
+                if (rag.ShieldArm() >= 0 && b[Head].x.y > 0.18 && b[Head].v.y < 0) {
+                    const int arm = rag.ShieldArm() + 1;
+                    const V3 wrist = b[arm].WorldPoint(rag.Capsules()[arm].b);
+                    wristGap = std::min(wristGap, Len(wrist - b[Head].x));
+                }
+            }
+            bool ok = rag.Asleep() && !rag.TimedOut() && !rag.Failed() && !rag.Supported();
+            if (trial == Persistent) ok &= extension > 0.10 && rag.RecoverySteps() == 2;
+            if (trial == Brief) ok &= rag.BraceArm() < 0 && rag.RecoverySteps() == 1;
+            if (trial == Diagonal) ok &= wristGap < 0.25;
+            if (trial == Clutch) ok &= rag.ShieldArm() < 0;
+            if (trial == Desk) ok &= rag.DeskFold() && fold > 0.25;
+            if (trial == BackWall) ok &= rag.WallSit() && hip < 0.90;
+            if (trial == Removed) ok &= rag.WallSit() && world.boxes.empty() && rag.Bodies()[Pelvis].x.y < 0.4;
+            // A moving prop cannot support the body. A later floor brace is still valid.
+            if (trial == Moving) ok &= !rag.WallSit() && !rag.DeskFold() && !rag.SideReach();
+            if (trial == Limp || trial == Disabled)
+                ok &= !rag.WallSit() && !rag.DeskFold() && rag.BraceArm() < 0 && rag.ShieldArm() < 0;
+            std::printf("landing %d Hz trial %d %s steps %d elbow %.2f wrist %.2f hip %.2f fold %.2f\n",
+                        fps, int(trial), ok ? "PASS" : "FAIL", rag.RecoverySteps(), extension, wristGap, hip, fold);
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+static bool SettlingChecks()
+{
+    constexpr double dt = 1.0 / 144;
+    std::vector<Mat34> bind;
+    for (const auto& bone : kBones) bind.push_back(Translate(bone.pos));
+    // Multiple small tilted props simultaneously overlap the right arm.
+    // Seed 118 produced a 64.76 m/s forearm spike before contact retries.
+    {
+        Ragdoll rag;
+        PlanesWorld world;
+        if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), bind.data(), bind.data(), dt, 0, {})) return false;
+        rag.SetHit(Zone::Cns, {1, 0, 0}, 0.1);
+        rag.Step(dt, &world);
+        std::minstd_rand rng(118);
+        auto unit = [&] { return rng() / double(rng.max()); };
+        for (int i = 0; i < 6; ++i) {
+            double a = unit() * 6.28;
+            V3 x{std::cos(a), std::sin(a), 0}, y{-std::sin(a), std::cos(a), 0};
+            world.oboxes.push_back({{-0.45 + 0.35 * unit(), 1.2 + 0.28 * unit(), 0.12 * unit() - 0.06},
+                                    {x, y, {0, 0, 1}}, {0.15, 0.03, 0.12}});
+        }
+        for (int f = 0; f < 32; ++f) {
+            rag.Step(dt, &world);
+            for (const auto& body : rag.Bodies()) if (!(Len(body.v) < 25)) return false;
+        }
+        if (!rag.Running() || !rag.ContactRetries()) return false;
+        world.oboxes.clear();
+        for (int f = 0; f < 144 * 9 && rag.Running(); ++f) rag.Step(dt, &world);
+        if (!rag.Asleep() || rag.TimedOut() || rag.Failed()) return false;
+    }
+    // A small prop moves into the line from the pelvis to the wrist, well below
+    // the outstretched arm. It must not push the wrist back toward the pelvis.
+    {
+        Ragdoll rag;
+        PlanesWorld world;
+        world.boxesDynamic = true;
+        if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), bind.data(), bind.data(), dt, 0, {})) return false;
+        rag.Step(dt, &world);
+        world.boxes = {{{0.33, 1.17, -0.04}, {0.39, 1.25, 0.04}}};
+        for (int i = 0; i < 4; ++i) {
+            rag.Step(dt, &world);
+            for (const auto& plane : rag.Planes()) {
+                if (plane.dynamic && plane.shapeMask) {
+                    std::printf("Distant prop created contact mask %llx\n", (unsigned long long)plane.shapeMask);
+                    return false;
+                }
+            }
+        }
+        if (!rag.RemoteDrops()) return false;
+    }
+    // Wall and ledge at varying offsets. Both can move, but stay still during the fall.
+    for (int id : {7, 8, 9, 19, 20, 21, 22, 30, 31, 33, 43, 44, 54, 55, 56, 57, 58, 59}) {
+        const double d = 0.25 + 0.08 * (id / 12);
+        PlanesWorld world;
+        world.boxesDynamic = true;
+        world.boxes = {{{-2, 0, d}, {2, 3, d + 0.1}}, {{0.33, 0, -0.44}, {1, 0.56, d}}};
+        const Mat34 rot = RotationAxisAngle({0, 1, 0}, (id % 12) * 3.14159265 / 6);
+        std::vector<Mat34> a, b;
+        for (const auto& bone : bind) {
+            b.push_back(Mul(rot, bone));
+            a.push_back(Mul(Translate({0, 0, float(-0.75 * dt)}), b.back()));
+        }
+        Ragdoll rag;
+        RagdollParams p;
+        p.profile = MotionProfile::For(id);
+        if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), a.data(), b.data(), dt, 0, p)) return false;
+        rag.SetHit(Zone::Torso, {0, 0, 1}, 0.3, id % 2);
+        for (int f = 0; f < 144 * 9 && rag.Running(); ++f) rag.Step(dt, &world);
+        if (rag.Failed() || rag.TimedOut() || !rag.Asleep()) {
+            std::printf("Movable ledge case %d failed to settle\n", id);
+            return false;
+        }
+    }
+
+    // Pull the platform away while the body is still active.
+    PlanesWorld world;
+    world.boxesDynamic = true;
+    world.boxes = {{{-3, 0, -3}, {3, 0.56, 3}}};
+    std::vector<Mat34> pose;
+    for (const auto& bone : bind) pose.push_back(Mul(Translate({0, 0.56, 0}), bone));
+    Ragdoll rag;
+    if (!rag.Init(MakeMap(), int(bind.size()), bind.data(), pose.data(), pose.data(), dt, 0, {})) return false;
+    for (int f = 0; f < 36; ++f) rag.Step(dt, &world);
+    if (!rag.Running() || rag.ContactRetries() || rag.Planes().size() < 2) return false;
+    world.boxes.clear();
+    rag.Step(dt, &world);
+    if (rag.Planes().size() != 1) return false;
+    for (int f = 0; f < 144 * 9 && rag.Running(); ++f) rag.Step(dt, &world);
+    return rag.Asleep() && !rag.Failed() && !rag.TimedOut() && rag.Bodies()[Pelvis].x.y < 0.56;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && !std::strcmp(argv[1], "--settling")) return SettlingChecks() ? 0 : 1;
+    if (argc == 2 && !std::strcmp(argv[1], "--reactions"))
+        return ReactionChecks() && WeightTransferChecks() && PitchRecoveryChecks() && GuardChecks() ? 0 : 1;
+    if (argc == 2 && !std::strcmp(argv[1], "--landing")) return LandingChecks() ? 0 : 1;
+    if (argc == 2 && !std::strcmp(argv[1], "--fatigue")) return FatigueChecks() ? 0 : 1;
+    if (argc == 2 && !std::strcmp(argv[1], "--handoff")) return HandoffCheck() && LaunchChecks() && YawChecks() ? 0 : 1;
+    if (argc == 2 && !std::strcmp(argv[1], "--adaptive")) return AdaptiveChecks() ? 0 : 1;
     bool check = false;
     const char* csvDir = nullptr;
     for (int i = 1; i < argc; ++i) {

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "rdmath.h"
+#include "profile.h"
 #include "xpbd.h"
 
 namespace rd {
@@ -23,6 +24,9 @@ struct BoneMap {
     std::vector<int> extraContacts[kSegCount]; // extra contact spheres at these bones (e.g. toes)
 };
 
+// A replay can create a dead entity before its skeleton has a displayed pose.
+bool ValidStartPose(const BoneMap& map, const std::vector<Mat34>& pose);
+
 // Death reactions (DESIGN §4, M3a)
 enum class Zone { None, Cns, Torso, LegL, LegR };
 enum Group { GHead, GTrunk, GArmL, GArmR, GLegL, GLegR, kGroupCount };
@@ -31,7 +35,8 @@ struct ZoneWeights {
 };
 // u in [0,1): one uniform random number. push: unit horizontal shooter → target. left: the body's left (LeftDir()).
 // A leg hit takes the leg on the shooter's side.
-Zone PickZone(double u, const ZoneWeights& w, V3 push, V3 left);
+// Critical hits have a direct limp probability. Only torso and leg weights split the rest.
+Zone PickZone(double u, const ZoneWeights& w, V3 push, V3 left, bool critical, int critLimpPercent);
 // DESIGN M11 blast: the added whole-body velocity (m/s) for an explosive death. away: body origin - blast origin
 // (any length; only its horizontal part is used, overhead = lift only). force: Damage.force (0..100, the game's
 // F/max(1,d²)). explosive: DAMAGE_EXPLOSIVE (inner band of rockets/vests/charges). gain: the menu slider (0 = none).
@@ -40,6 +45,8 @@ V3 BlastVelocity(V3 away, double force, bool explosive, double gain);
 double ToneAt(Zone zone, Group g, double t);
 
 struct RagdollParams {
+    MotionProfile profile;
+    double staggerFatigue = 0; // active stagger at handoff, [0, 1]
     double massKg = 80;
     SolverParams solver;
     double maxLinear = 50, maxAngular = 30;   // blend-in velocity clamp (DESIGN §3)
@@ -75,7 +82,7 @@ struct RagdollParams {
 
 // Fix F helpers (exposed for tests). MergePlane: OR the masks into an identical plane, else append unless at cap
 // (false = dropped). ResolveOpposedPlanes: per sphere k (bit k), of two opposed planes leaving it no room, drop the one
-// its pelvis ray didn't find, else the one its centre is less in front of; plane 0 (floor) is never dropped.
+// its pelvis ray didn't find, else the one its centre is less in front of; plane 0 (floor) is never dropped. Dense sets retain up to four additional faces.
 bool MergePlane(std::vector<ContactPlane>& planes, const ContactPlane& pl, size_t cap);
 int ResolveOpposedPlanes(std::vector<ContactPlane>& planes, const std::vector<V3>& centres, const std::vector<double>& radii);
 
@@ -89,13 +96,15 @@ struct World {
 class Ragdoll {
   public:
     // bindModel: bind-pose bone matrices (joint frames). pose0/pose1: bone world matrices one frame apart (dt1 s),
-    // the sim starts at pose1 with the velocity between them. floorY: static floor plane height.
+    // displayedPose overrides initial placement (default pose1). Only pose0 → pose1 supplies velocity.
+    // floorY: static floor plane height.
     // Returns false (and stays inactive) if a needed bone is missing or the geometry is degenerate.
     bool Init(const BoneMap& map, int boneCount, const Mat34* bindModel, const Mat34* pose0, const Mat34* pose1,
-              double dt1, double floorY, const RagdollParams& params);
+              double dt1, double floorY, const RagdollParams& params, const Mat34* displayedPose = nullptr);
 
     // others: capsules of other ragdolls nearby, static for this frame (DESIGN M2c)
     void Step(double dt, const World* world, const std::vector<StaticCapsule>* others = nullptr); // no-op asleep/failed
+    bool ExchangeMomentum(Ragdoll& other, double dt); // one call per active pair per frame
     void AppendWorldCapsules(std::vector<StaticCapsule>& out) const; // this ragdoll's capsules now, for the others
     double MaxObstaclePenetration(const std::vector<StaticCapsule>& obs) const; // m (diagnostic)
     int CapsulesTouching(const std::vector<StaticCapsule>& obs, double gap) const; // own capsules within gap of one
@@ -121,6 +130,28 @@ class Ragdoll {
     double Tone(Group g) const; // M3a schedule, with CATCHFALL overriding the arms (DESIGN M4a)
     double ResidualTone(Group g) const; // DESIGN M8 slow fade (0 on head shots and groups the schedule leaves limp)
     double DriveTone(Group g) const { return std::max(Tone(g), ResidualTone(g)); } // what the drives use
+    double WallSlide() const { return motion_.slide; }
+    bool LowStart() const { return motion_.low; }
+    double HeadTuck() const { return motion_.tuck; }
+    double ShoulderRoll() const { return motion_.roll; }
+    int KneelingLeg() const { return motion_.knee; }
+    bool WallSit() const { return motion_.sitStart >= 0; }
+    bool DeskFold() const { return motion_.deskFold; }
+    int ShieldArm() const { return motion_.shieldArm; }
+    int BraceArm() const { return motion_.braceArm; }
+    int YieldingLeg() const { return motion_.yieldLeg; }
+    int RecoverySteps() const { return motion_.steps; }
+    bool InitialTip() const { return motion_.initialTip; }
+    bool TipCleared() const { return motion_.initialTip && !motion_.tipping; }
+    bool StrongRecoil() const { return motion_.recoil; }
+    double PeakLean() const { return motion_.peakLean; }
+    bool Supported() const { return motion_.supportArm >= 0; }
+    int SupportArm() const { return motion_.supportArm; }
+    bool PivotRelease() const { return motion_.pivotRelease; }
+    double SupportTurn() const { return motion_.supportTurn; }
+    double GripTurn() const { return motion_.gripTurn; }
+    bool SideReach() const { return motion_.sideReach; }
+    bool Gripping() const { return motion_.grip; }
     bool Reached() const { return reachOk_; }  // the arms reached in this fall
     Zone HitZone() const { return zone_; }
 
@@ -137,12 +168,17 @@ class Ragdoll {
     // Which blow-up check tripped ("nan", "linear", "angular", "stretch"), on which segment, with what value
     const char* FailReason(int* seg, double* value) const { *seg = failSeg_; *value = failValue_; return failReason_; }
     bool StartedAtRest() const { return startedAtRest_; } // blend-in velocity dropped as a discontinuity
+    double StartYaw() const { return startYaw_; }
+    double TorsoYawRate() const { return 0.5 * (bodies_[Pelvis].omega.y + bodies_[Chest].omega.y); }
+    double StartPitch() const { return startPitch_; }
     double BlendSpeed() const { return blendSpeed_; } // max |x1-x0|/dt1 over the bodies at Init (m/s)
+    int ContactRetries() const { return contactRetries_; }
     int SpinClamps() const { return spinClamps_; }    // bodies clamped by maxSpin so far
     // spheres with geometry between the pelvis and their centre: a limb that starts inside or through a wall (LOG F)
     int StartBehind(const World* world, int* firstSeg) const;
     uint64_t Ghosts() const { return ghost_; } // spheres still ghosted (started behind geometry, LOG F)
-    int OpposedDrops() const { return opposedDrops_; } // sphere-frames with an infeasible opposed plane dropped (LOG F)
+    int RemoteDrops() const { return remoteDrops_; }
+    int OpposedDrops() const { return opposedDrops_; } // opposed or excess contacts removed
     int PlaneOverflow() const { return planeOverflow_; } // planes dropped at the 64 cap (DESIGN fix F)
     int DroppedPlanes() const { return droppedPlanes_; } // plane-frames of raised up-facing planes under no sphere (LOG E)
     double KineticEnergy() const { return rd::KineticEnergy(bodies_); }
@@ -173,13 +209,16 @@ class Ragdoll {
     int boneCount_ = 0;
     RagdollParams params_;
     double floorY_ = 0;
-    std::vector<Body> bodies_;
+    std::vector<Body> bodies_, beforeContacts_;
     std::vector<Joint> joints_;
     std::vector<ShapePoint> shapes_;
     std::vector<Capsule> capsules_;      // one per segment, index = Seg
     std::vector<Capsule> selfCaps_;      // capsules_ with the hands added to the forearms: self-collision only (LOG hands)
     std::vector<CapsulePair> selfPairs_; // enabled self-collision pairs (DESIGN M2b)
-    std::vector<ContactPlane> planes_;
+    std::vector<ContactPlane> planes_, keptPlanes_;
+    std::vector<V3> centres_;
+    std::vector<double> radii_, below_;
+    SolverScratch scratch_;
     std::vector<Driven> driven_;
     bool active_ = false, asleep_ = false, failed_ = false;
     double calmTime_ = 0;
@@ -188,12 +227,14 @@ class Ragdoll {
     int failSeg_ = -1;
     double failValue_ = 0;
     bool startedAtRest_ = false;
-    double blendSpeed_ = 0;
-    int spinClamps_ = 0;
+    double blendSpeed_ = 0, startPitch_ = 0, startYaw_ = 0;
+    void LimitStartRotation();
+    double LimitRotation(V3 centre, V3 axis, double lower, double upper, double fraction);
+    int spinClamps_ = 0, contactRetries_ = 0;
     bool timedOut_ = false;
     int droppedPlanes_ = 0;
     int planeOverflow_ = 0;
-    int opposedDrops_ = 0;
+    int opposedDrops_ = 0, remoteDrops_ = 0;
     uint64_t ghost_ = 0; // spheres that started behind geometry: floor-only until their pelvis ray is clear (LOG F)
     unsigned frame_ = 0; // CollectPlanes calls (side-ray rotation, DESIGN fix F)
     double time_ = 0; // s since Init
@@ -211,6 +252,50 @@ class Ragdoll {
     double fenceHold_ = 0;
     // CLUTCH (DESIGN M4b)
     void UpdateClutch();
+    void AimLimb(Seg upper, V3 target); // arms and legs share the same two-bone hinge geometry
+    struct Motion {
+        int steps = 0, swing = -1;
+        double start = 0;
+        V3 from, to, initialLeft;
+        int braceArm = -1, shieldArm = -1;
+        double shieldStart = 0;
+        double braceStart = 0;
+        Q bracePose;
+        bool braceDone = false;
+        double sitStart = -1, deskBend = 0;
+        Q sitPose[4];
+        bool deskFold = false;
+        int supportArm = -1;
+        V3 anchor, normal;
+        double probeAt = 0, sideProbeAt = 0, slide = 0;
+        double peakLean = 0, tuck = 0, roll = 0, kneeStart = 0, approach = 0, chestSpeed = 0;
+        int knee = -1, yieldLeg = -1;
+        double yieldStart = 0;
+        Q yieldPose;
+        bool low = false, tipping = false, initialTip = false, recoil = false;
+        double supportStart = 0, supportTurn = 0, gripTurn = 0;
+        bool pivotRelease = false;
+        bool released = false, grip = false, sideReach = false;
+    } motion_;
+    void UpdateMotion(const World* world, double dt);
+    // A reserved hand changes upper-body control, but both legs can still work.
+    bool CanRecover() const { return params_.profile.adaptive && zone_ == Zone::Torso && !motion_.low; }
+    bool CanBalance() const { return params_.profile.adaptive && zone_ == Zone::Torso && clutchArm_ < 0; }
+    void Balance();
+    double StepDuration() const;
+    double Persistence() const;
+    void YieldKnee();
+    void GuardWound();
+    void LandingBrace();
+    void ShieldHead();
+    void SurfacePose(const World* world, double dt);
+    V3 PredictedCentre(double ahead) const;
+    void ShiftWeight(Seg stance, double phase);
+    void Protect(double dt);
+    void Kneel();
+    void Support(const World* world);
+    double MotionTone(Group g) const;
+    double FadeTime(Group g, double t) const;
     bool ArmCatches(Seg upperArm) const { return upperArm != clutchArm_; }
     int clutchArm_ = -1;
     Seg woundSeg_ = Pelvis;

@@ -220,24 +220,18 @@ void SolveJoint(std::vector<Body>& bodies, const Joint& j, double h, double maxL
     ApplyPositional(A, pa - A->x, B, pb - B->x, pb - pa, 0, h);
 }
 
-struct Contact {
-    int body;
-    V3 localPoint; // contact point, body frame
-    V3 n;
-    double lambdaN;
-};
-
 void SolveContacts(std::vector<Body>& bodies, const std::vector<ShapePoint>& shapes,
                    const std::vector<ContactPlane>& planes, const SolverParams& p, double h,
-                   std::vector<Contact>& out)
+                   SolverScratch& scratch)
 {
+    auto& out = scratch.contacts;
+    size_t next = 0;
     for (size_t si = 0; si < shapes.size(); ++si) {
         const ShapePoint& s = shapes[si];
         Body& b = bodies[s.body];
-        for (const ContactPlane& pl : planes) {
-            if (si < 64 && !((pl.shapeMask >> si) & 1)) {
-                continue;
-            }
+        while (next < scratch.planeEnds[si]) {
+            const size_t planeIndex = scratch.planeIndices[next++];
+            const ContactPlane& pl = planes[planeIndex];
             V3 c = b.WorldPoint(s.local);
             double depth = s.radius - (Dot(pl.n, c) - pl.d);
             if (depth <= 0) {
@@ -268,6 +262,7 @@ void SolveContacts(std::vector<Body>& bodies, const std::vector<ShapePoint>& sha
                     ApplyPositional(&b, rr, nullptr, {}, -dpt, 0, h);
                 }
             }
+            scratch.touchedStaticSurface |= planeIndex != 0 && !pl.dynamic;
             out.push_back({s.body, lp, pl.n, lambdaN});
         }
     }
@@ -275,16 +270,27 @@ void SolveContacts(std::vector<Body>& bodies, const std::vector<ShapePoint>& sha
 
 // Self-collision (DESIGN M2b): capsule vs capsule within one ragdoll, normal only (no friction in v1)
 void SolveSelf(std::vector<Body>& bodies, const std::vector<Capsule>& caps, const std::vector<CapsulePair>& pairs,
-               const SolverParams& p, double h)
+               const SolverParams& p, double h, std::vector<SolverScratch::Segment>& segments)
 {
+    if (pairs.empty()) return;
+    // One self capsule per body. Only the corrected pair changes during this pass.
+    auto refresh = [&](size_t i) {
+        const Capsule& c = caps[i];
+        const Body& b = bodies[c.body];
+        V3 a0 = b.WorldPoint(c.a), a1 = b.WorldPoint(c.b);
+        segments[i] = {a0, a1, Len(a1 - a0)};
+    };
+    segments.resize(caps.size());
+    for (size_t i = 0; i < caps.size(); ++i) refresh(i);
     for (const CapsulePair& pr : pairs) {
         const Capsule& A = caps[pr.i];
         const Capsule& B = caps[pr.j];
         Body& ba = bodies[A.body];
         Body& bb = bodies[B.body];
-        const V3 a0 = ba.WorldPoint(A.a), a1 = ba.WorldPoint(A.b), b0 = bb.WorldPoint(B.a), b1 = bb.WorldPoint(B.b);
+        const auto& [a0, a1, lenA] = segments[pr.i];
+        const auto& [b0, b1, lenB] = segments[pr.j];
         // bounding spheres first (exact: apart → the capsules can't touch), as in SolveObstacles (performance)
-        double reach = (Len(a1 - a0) + Len(b1 - b0)) * 0.5 + A.radius + B.radius;
+        double reach = (lenA + lenB) * 0.5 + A.radius + B.radius;
         V3 dm = (b0 + b1 - a0 - a1) * 0.5;
         if (Dot(dm, dm) > reach * reach) {
             continue;
@@ -308,11 +314,14 @@ void SolveSelf(std::vector<Body>& bodies, const std::vector<Capsule>& caps, cons
         V3 n = d * (1.0 / dist); // A → B
         V3 pa = c1 + n * A.radius, pb = c2 - n * B.radius;
         ApplyPositional(&ba, pa - ba.x, &bb, pb - bb.x, n * -depth, 0, h); // A moves along -n, B along +n
+        refresh(pr.i);
+        refresh(pr.j);
     }
 }
 
 // Ragdoll vs ragdoll (DESIGN M2c): our capsules against static obstacle capsules, normal only
 void SolveObstacles(std::vector<Body>& bodies, const std::vector<Capsule>& caps, const std::vector<StaticCapsule>& obs,
+                    const std::vector<SolverScratch::Bound>& bounds,
                     const SolverParams& p, double h)
 {
     for (const Capsule& c : caps) {
@@ -320,10 +329,11 @@ void SolveObstacles(std::vector<Body>& bodies, const std::vector<Capsule>& caps,
         const V3 wa = b.WorldPoint(c.a), wb = b.WorldPoint(c.b);
         const V3 mid = (wa + wb) * 0.5;
         const double reach = Len(wb - wa) * 0.5 + c.radius;
-        for (const StaticCapsule& o : obs) {
+        for (size_t i = 0; i < obs.size(); ++i) {
+            const auto& o = obs[i];
             // bounding spheres first: most pairs are far apart (DESIGN M2c cost)
-            double oReach = Len(o.b - o.a) * 0.5 + o.radius + reach;
-            V3 dm = (o.a + o.b) * 0.5 - mid;
+            double oReach = bounds[i].reach + reach;
+            V3 dm = bounds[i].mid - mid;
             if (Dot(dm, dm) > oReach * oReach) {
                 continue;
             }
@@ -371,14 +381,30 @@ double HingeAngle(const Joint& j, Q qa, Q qb)
 void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, const std::vector<ShapePoint>& shapes,
                const std::vector<ContactPlane>& planes, const SolverParams& p, double dt,
                const std::vector<Capsule>& capsules, const std::vector<CapsulePair>& selfPairs,
-               const std::vector<StaticCapsule>& obstacles, const std::vector<Capsule>* obstacleCapsules)
+               const std::vector<StaticCapsule>& obstacles, const std::vector<Capsule>* obstacleCapsules,
+               SolverScratch* scratch)
 {
     if (dt <= 0 || p.substepDt <= 0 || p.maxSubsteps <= 0) {
         return;
     }
     const int n = std::clamp((int)std::ceil(dt / p.substepDt - 1e-9), 1, p.maxSubsteps);
     const double h = dt / n;
-    std::vector<Contact> contacts;
+    SolverScratch local;
+    if (!scratch) scratch = &local;
+    // Plane masks are constant for the whole frame. Preserve the original constraint order.
+    scratch->touchedStaticSurface = false;
+    scratch->planeIndices.clear();
+    scratch->planeEnds.clear();
+    for (size_t si = 0; si < shapes.size(); ++si) {
+        for (size_t i = 0; i < planes.size(); ++i)
+            if (si >= 64 || (planes[i].shapeMask & (uint64_t(1) << si))) scratch->planeIndices.push_back(i);
+        scratch->planeEnds.push_back(scratch->planeIndices.size());
+    }
+    auto& contacts = scratch->contacts;
+    auto& bounds = scratch->bounds;
+    bounds.clear();
+    for (const auto& o : obstacles)
+        bounds.push_back({(o.a + o.b) * 0.5, Len(o.b - o.a) * 0.5 + o.radius});
     for (int step = 0; step < n; ++step) {
         for (Body& b : bodies) { // Algorithm 2, integration
             b.xPrev = b.x;
@@ -397,9 +423,10 @@ void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, cons
             SolveJoint(bodies, j, h, p.maxLimitCorrectionSpeed);
         }
         contacts.clear();
-        SolveSelf(bodies, capsules, selfPairs, p, h); // before the planes: the floor has the last word (LOG M2b)
-        SolveObstacles(bodies, obstacleCapsules ? *obstacleCapsules : capsules, obstacles, p, h);
-        SolveContacts(bodies, shapes, planes, p, h, contacts);
+        SolveSelf(bodies, capsules, selfPairs, p, h, scratch->segments); // before the planes: the floor has the last word (LOG M2b)
+        if (!obstacles.empty())
+            SolveObstacles(bodies, obstacleCapsules ? *obstacleCapsules : capsules, obstacles, bounds, p, h);
+        SolveContacts(bodies, shapes, planes, p, h, *scratch);
         for (Body& b : bodies) { // velocity update
             if (b.invMass <= 0) {
                 continue;

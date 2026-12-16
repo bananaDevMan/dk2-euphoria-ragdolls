@@ -5,6 +5,7 @@
 // Y up, Z forward, X left. The game's position never changes; every offset returns to 0 before the entry ends.
 #pragma once
 #include "rdmath.h"
+#include "profile.h"
 
 namespace rd {
 
@@ -30,7 +31,8 @@ public:
     // A new stun while one runs: stretches T if t < 0.5 T (every envelope still on its plateau), else ignored.
     bool Extend(float T);
     // A hit: dir = shooter → target (horizontal part used). Pushes stack.
-    void Push(Vec3 dir, float severity, float strength);
+    void Push(Vec3 dir, float severity, float strength, MotionProfile profile = {});
+    float Fatigue() const { return fatigue_; }
     // This frame only: keep the body offset within maxBody (a wall behind them). Call before Step.
     void Limit(float maxBody) { limit_ = maxBody < 0 ? 0 : maxBody; }
     // The entity turned: r = inverse(model now) · model before (rotation only). Re-expresses the offsets so the
@@ -66,6 +68,7 @@ private:
     Foot foot_[2];
     Vec3 P_{}, V_{}, S_{}; // body offset, its velocity, the smoothed velocity (lean, flail)
     float flail_ = 0;      // the balance-flail weight, smoothed (a shotgun's pellets push in one frame)
+    float fatigue_ = 0, pace_ = 1;
     float hold_ = 1e3f;    // s since the last hit: pushed bodies hold their ground 0.5 s before springing back
     Vec3 Lt_{}, L_{}, Lv_{}; // stacked lean from hits (rotation vector): its target, value and rate
     Vec3 away_{0, 0, -1};

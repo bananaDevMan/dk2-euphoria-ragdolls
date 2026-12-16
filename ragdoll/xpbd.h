@@ -3,6 +3,7 @@
 // No game headers. Y is up.
 #pragma once
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -177,13 +178,30 @@ struct CapsulePair {
 void ClosestSegmentPoints(V3 p1, V3 q1, V3 p2, V3 q2, V3* c1, V3* c2);
 double CapsulePenetration(const std::vector<Body>& bodies, const Capsule& A, const Capsule& B); // > 0 = overlap (m)
 
+struct Contact {
+    int body;
+    V3 localPoint; // contact point, body frame
+    V3 n;
+    double lambdaN;
+};
+
+struct SolverScratch {
+    struct Bound { V3 mid; double reach; };
+    struct Segment { V3 a, b; double length; };
+    std::vector<Segment> segments;
+    std::vector<Bound> bounds;
+    bool touchedStaticSurface = false; // fixed non-floor contact during any substep
+    std::vector<Contact> contacts;
+    std::vector<std::size_t> planeIndices, planeEnds;
+};
+
 // One frame: Algorithm 2 with Gauss-Seidel position solve (joints, then contacts) and the sec. 3.6 velocity pass.
 // planes are static for the frame (collected once per frame, sec. 3.5).
 void StepFrame(std::vector<Body>& bodies, const std::vector<Joint>& joints, const std::vector<ShapePoint>& shapes,
                const std::vector<ContactPlane>& planes, const SolverParams& p, double dt,
                const std::vector<Capsule>& capsules = {}, const std::vector<CapsulePair>& selfPairs = {},
                const std::vector<StaticCapsule>& obstacles = {},
-               const std::vector<Capsule>* obstacleCapsules = nullptr); // vs obstacles (default: capsules)
+               const std::vector<Capsule>* obstacleCapsules = nullptr, SolverScratch* scratch = nullptr); // vs obstacles (default: capsules)
 
 // Diagnostics
 double HingeAngle(const Joint& j, Q qa, Q qb); // rad, the angle the hinge limits use (flexion > 0)

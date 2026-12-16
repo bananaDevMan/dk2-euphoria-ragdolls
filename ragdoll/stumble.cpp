@@ -147,7 +147,7 @@ bool Stumble::Extend(float T)
     return true;
 }
 
-void Stumble::Push(Vec3 dir, float severity, float strength)
+void Stumble::Push(Vec3 dir, float severity, float strength, MotionProfile profile)
 {
     Vec3 d = Normalized(Flat(dir));
     if (!(strength > 0) || !(severity > 0) || Length(d) < 0.5f) {
@@ -158,6 +158,11 @@ void Stumble::Push(Vec3 dir, float severity, float strength)
         active_ = true;
     }
     float k = severity * std::min(strength, 2.0f);
+    if (profile.adaptive) {
+        pace_ = profile.pace;
+        k *= (1 + 0.2f * fatigue_) / profile.strength;
+        fatigue_ = std::min(1.0f, fatigue_ + 0.3f * severity);
+    }
     // pushes stack (DESIGN M7): a quick shove (~0.2 m · severity, damped at 6/s) and 12° of lean each
     V_ = ClampLen(V_ + d * (1.2f * k), 2.0f);
     Lt_ = ClampLen(Lt_ + Cross(kUp, d) * (12 * kDeg * k), 30 * kDeg);
@@ -221,12 +226,13 @@ void Stumble::Substep(float h)
     }
     const Vec3 G = Goal();
     hold_ += h;
+    if (fatigue_ > 0) fatigue_ *= std::exp(-1.4f * h);
     if (!stun_ && hold_ < 0.5f) { // shoved: the push dies out where it got them (stacking hits walk them back)
         V_ = V_ * std::exp(-6 * h);
         P_ = Flat(P_ + V_ * h);
     } else { // springs back (by then the shove has decayed to 5%: no velocity jump)
         Vec3 x = P_ - G;
-        SpringStep(x, V_, stun_ ? 3.0f : 2.5f, h);
+        SpringStep(x, V_, stun_ ? 3.0f : 2.5f / (pace_ + 0.3f * fatigue_), h);
         P_ = Flat(G + x);
     }
     if (hold_ > 0.4f) Lt_ = Lt_ * std::exp(-2.5f * h); // the stacked lean recovers once the hits stop
@@ -294,7 +300,7 @@ void Stumble::Substep(float h)
             f.from = f.pos;
             f.to = to;
             f.t0 = clock_;
-            f.dur = std::clamp(0.16f + 0.35f * dist, 0.16f, 0.3f) * (stun_ ? 1.15f : 1.0f);
+            f.dur = std::clamp(0.16f + 0.35f * dist, 0.16f, 0.3f) * (stun_ ? 1.15f : pace_);
             f.stepping = true;
             ++stepCount_;
         }

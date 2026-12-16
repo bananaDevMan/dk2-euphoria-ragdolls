@@ -148,9 +148,27 @@ V3 ClampLen(V3 v, double maxLen)
 
 } // namespace
 
-bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const Mat34* pose0, const Mat34* pose1,
-                   double dt1, double floorY, const RagdollParams& params)
+bool ValidStartPose(const BoneMap& map, const std::vector<Mat34>& pose)
 {
+    for (const auto& bone : pose)
+        for (const auto& row : bone.m)
+            for (float value : row)
+                if (!std::isfinite(value)) return false;
+    for (int s = 0; s < kSegCount; ++s) {
+        const int a = map.start[s], b = map.end[s];
+        if (a < 0 || b < 0 || size_t(a) >= pose.size() || size_t(b) >= pose.size()) return false;
+        if (Len(Pos(pose[a]) - Pos(pose[b])) < 1e-3) return false;
+        bool ok;
+        Inverse(pose[a], &ok);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const Mat34* pose0, const Mat34* pose1,
+                   double dt1, double floorY, const RagdollParams& params, const Mat34* displayedPose)
+{
+    const Mat34* startPose = displayedPose ? displayedPose : pose1;
     active_ = asleep_ = failed_ = false;
     calmTime_ = 0;
     zone_ = Zone::None;
@@ -159,17 +177,19 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
     failSeg_ = -1;
     failValue_ = 0;
     startedAtRest_ = false;
-    spinClamps_ = 0;
+    spinClamps_ = contactRetries_ = 0;
     timedOut_ = false;
     frame_ = 0;
     ghost_ = 0;
     droppedPlanes_ = 0;
     planeOverflow_ = 0;
     opposedDrops_ = 0;
+    remoteDrops_ = 0;
     double maxBlend = 0;
     map_ = map;
     boneCount_ = boneCount;
     params_ = params;
+    motion_ = {};
     floorY_ = floorY;
     auto valid = [&](int b) { return b >= 0 && b < boneCount; };
     for (int s = 0; s < kSegCount; ++s) {
@@ -193,14 +213,14 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
         localQ[s] = FromTo({0, 1, 0}, InvRotate(boneBind, bindDir[s])); // segment frame: +Y along the segment
         bindQ[s] = boneBind * localQ[s];
 
-        len[s] = Len(Pos(pose1[e]) - Pos(pose1[a]));
+        len[s] = Len(Pos(startPose[e]) - Pos(startPose[a]));
         if (len[s] < 1e-3) {
             return false;
         }
-        q1[s] = RigidQ(pose1[a]) * localQ[s];
+        q1[s] = RigidQ(startPose[a]) * localQ[s];
         Q q0 = RigidQ(pose0[a]) * localQ[s];
         double comLen = kSeg[s].comFrac * len[s];
-        V3 x1 = Pos(pose1[a]) + Rotate(q1[s], {0, comLen, 0});
+        V3 x1 = Pos(startPose[a]) + Rotate(q1[s], {0, comLen, 0});
         V3 x0 = Pos(pose0[a]) + Rotate(q0, {0, comLen, 0});
 
         Body& b = bodies_[s];
@@ -212,12 +232,16 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
         b.x = b.xPrev = x1;
         b.q = b.qPrev = q1[s];
         if (dt1 > 0) {
-            double sp = Len(x1 - x0) / dt1;
+            // The death clip may already have changed stance. Its absolute offset must contribute
+            // neither to the initial position nor to the difference between the two velocity samples.
+            const Q sampleQ = displayedPose ? RigidQ(pose1[a]) * localQ[s] : q1[s];
+            const V3 sampleX = displayedPose ? Pos(pose1[a]) + Rotate(sampleQ, {0, comLen, 0}) : x1;
+            double sp = Len(sampleX - x0) / dt1;
             if (!(sp <= maxBlend)) {
                 maxBlend = sp; // NaN propagates, so it also forces the rest-start
             }
-            b.v = ClampLen((x1 - x0) * (1.0 / dt1), params.maxLinear);
-            Q dq = q1[s] * Conj(q0);
+            b.v = ClampLen((sampleX - x0) * (1.0 / dt1), params.maxLinear);
+            Q dq = sampleQ * Conj(q0);
             V3 w = V3{dq.x, dq.y, dq.z} * (2.0 / dt1);
             b.omega = ClampLen(dq.w >= 0 ? w : -w, params.maxAngular);
         }
@@ -246,7 +270,7 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
         Joint j;
         j.a = p;
         j.b = s;
-        V3 anchor = Pos(pose1[map.start[s]]);
+        V3 anchor = Pos(startPose[map.start[s]]);
         j.ra = InvRotate(bodies_[p].q, anchor - bodies_[p].x);
         j.rb = InvRotate(bodies_[s].q, anchor - bodies_[s].x);
         if (ji.hinge) {
@@ -347,7 +371,7 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
         shapes_.push_back({s, {0, len[s] - comLen, 0}, r, fr});
         for (int bone : map.extraContacts[s]) {
             if (valid(bone)) {
-                shapes_.push_back({s, InvRotate(bodies_[s].q, Pos(pose1[bone]) - bodies_[s].x), 0.04, fr});
+                shapes_.push_back({s, InvRotate(bodies_[s].q, Pos(startPose[bone]) - bodies_[s].x), 0.04, fr});
             }
         }
     }
@@ -356,7 +380,7 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
     auto addDriven = [&](int bone, Seg s) {
         if (valid(bone)) {
             Mat34 body = ToMat(bodies_[s].q, bodies_[s].x);
-            driven_.push_back({bone, s, Mul(Inverse(body), pose1[bone])});
+            driven_.push_back({bone, s, Mul(Inverse(body), startPose[bone])});
         }
     };
     for (int s = 0; s < kSegCount; ++s) {
@@ -366,9 +390,49 @@ bool Ragdoll::Init(const BoneMap& map, int boneCount, const Mat34* bind, const M
         addDriven(f.bone, f.seg);
     }
 
+    startPitch_ = startYaw_ = 0;
+    if (displayedPose && !startedAtRest_) LimitStartRotation();
+    if (params.profile.adaptive) {
+        const V3 v = bodies_[Pelvis].v;
+        motion_.approach = Len({v.x, 0, v.z});
+        motion_.low = bodies_[Pelvis].x.y - floorY < 0.92 * (len[ThighL] + len[CalfL]);
+    }
     planes_ = {{{0, 1, 0}, floorY}};
     active_ = true;
     return true;
+}
+
+// Remove excess rigid rotation around the mass centre. Relative limb
+// movement, the rendered pose and centre-of-mass velocity are unchanged.
+void Ragdoll::LimitStartRotation()
+{
+    const V3 up{0, 1, 0};
+    const V3 trunk = bodies_[Chest].x - bodies_[Pelvis].x;
+    if (trunk.y < 0.7 * Len(trunk)) return;
+    const V3 centre = PredictedCentre(0);
+    startPitch_ = LimitRotation(centre, Norm(Cross(ChestForward(), up)), -INFINITY, 3.5, 1);
+    startYaw_ = LimitRotation(centre, up, -1.6, 1.6, 1);
+}
+
+double Ragdoll::LimitRotation(V3 centre, V3 axis, double lower, double upper, double fraction)
+{
+    double momentum = 0, inertia = 0;
+    for (const Body& b : bodies_) {
+        const V3 tangent = Cross(axis, b.x - centre);
+        const V3 ia = b.I(axis);
+        momentum += Dot(tangent, b.v) / b.invMass + Dot(ia, b.omega);
+        inertia += Dot(tangent, tangent) / b.invMass + Dot(ia, axis);
+    }
+    if (!(inertia > 1e-8)) return 0.0;
+    const double rate = momentum / inertia;
+    const double excess = (rate - std::clamp(rate, lower, upper)) * fraction;
+    if (excess != 0) {
+        for (Body& b : bodies_) {
+            b.v -= Cross(axis * excess, b.x - centre);
+            b.omega -= axis * excess;
+        }
+    }
+    return rate;
 }
 
 void Ragdoll::CollectPlanes(const World* world, double dt)
@@ -376,24 +440,27 @@ void Ragdoll::CollectPlanes(const World* world, double dt)
     // Planes act per sphere (DESIGN fix F): a plane acts only on the spheres whose own rays found it. Infinite planes
     // acting on every sphere squeeze a body in a doorway between both faces of a thin wall until it blows up (LOG F).
     // Keep last frame's planes for the spheres in their mask that are still near them (a body resting on a wall).
-    std::vector<ContactPlane> kept;
+    auto& centres = centres_;
+    auto& radii = radii_;
+    centres.clear();
+    radii.clear();
+    for (const ShapePoint& sp : shapes_) {
+        centres.push_back(bodies_[sp.body].WorldPoint(sp.local));
+        radii.push_back(sp.radius);
+    }
+    auto& kept = keptPlanes_;
+    kept.clear();
     for (size_t i = 1; i < planes_.size(); ++i) {
-        if (planes_[i].dynamic) {
-            // a moving object's plane is stale next frame: kept ones pile up into a squeeze (LOG "Moving objects")
-            // ponytail: resting physics furniture counts as moving too, so a body leaning on it may need the 8 s freeze;
-            // upgrade: dynamic only if the object moved in the last ~0.5 s
-            continue;
-        }
         uint64_t near = 0;
         for (size_t k = 0; k < shapes_.size() && k < 64; ++k) {
             const ShapePoint& s = shapes_[k];
-            V3 c = bodies_[s.body].WorldPoint(s.local);
+            V3 c = centres[k];
             if (((planes_[i].shapeMask >> k) & 1) && Dot(planes_[i].n, c) - planes_[i].d < s.radius + params_.contactMargin) {
                 near |= uint64_t(1) << k;
             }
         }
         if (near) {
-            kept.push_back({planes_[i].n, planes_[i].d, planes_[i].pelvisMask & near, near});
+            kept.push_back({planes_[i].n, planes_[i].d, planes_[i].pelvisMask & near, near, planes_[i].dynamic});
         }
     }
     planes_.assign(1, {{0, 1, 0}, floorY_}); // the floor acts on every sphere
@@ -403,12 +470,12 @@ void Ragdoll::CollectPlanes(const World* world, double dt)
         }
     };
     for (const ContactPlane& pl : kept) {
-        add(pl);
+        if (!pl.dynamic) add(pl);
     }
     if (!world) {
         return;
     }
-    auto cast = [&](V3 from, V3 dir, double reach, uint64_t mask, bool fromPelvis = false) -> double { // hit t, or -1
+    auto cast = [&](V3 from, V3 dir, double reach, uint64_t mask, double pelvisDistance = 0) -> double { // hit t, or -1
         double t = 0;
         V3 n;
         world->hitDynamic = false;
@@ -416,6 +483,23 @@ void Ragdoll::CollectPlanes(const World* world, double dt)
             return -1.0;
         }
         const bool dyn = world->hitDynamic;
+        // A wall separates the limb from the pelvis. A small movable object
+        // crossing the same ray only constrains a sphere within local reach.
+        const bool fromPelvis = pelvisDistance > 0;
+        // Keep an extra margin for the far face. A grazing ray can span a
+        // long distance while the sphere is still close along the face normal.
+        const double localReach = reach - pelvisDistance + params_.contactMargin;
+        if (dyn && fromPelvis && pelvisDistance - t > localReach) {
+            // A thick object can contain the limb. Only discard the contact if
+            // the reverse ray confirms a gap beyond the object's other face.
+            double gap = 0;
+            V3 reverseNormal;
+            if (world->Raycast(from + dir * pelvisDistance, -dir, pelvisDistance - t, &gap, &reverseNormal) &&
+                world->hitDynamic && gap * std::abs(Dot(dir, Norm(reverseNormal))) > localReach) {
+                ++remoteDrops_;
+                return -1.0;
+            }
+        }
         // Len >= 0.5 also rejects NaN (bad normals would fill the cap); a ghost's own hits aren't planes (floor only)
         if (Len(n) >= 0.5 && !(mask & ghost_)) {
             n = Norm(n);
@@ -429,13 +513,24 @@ void Ragdoll::CollectPlanes(const World* world, double dt)
         }
         return t;
     };
+    // Dynamic planes are only ray directions. Recheck support between scheduled
+    // casts so a resting sphere doesn't lose contact for two frames at a time.
+    for (const ContactPlane& pl : kept) {
+        if (!pl.dynamic) continue;
+        for (size_t k = 0; k < shapes_.size() && k < 64; ++k) {
+            const uint64_t bit = uint64_t(1) << k;
+            if (pl.shapeMask & bit) {
+                cast(centres[k], -pl.n, radii[k] + params_.contactMargin, bit);
+            }
+        }
+    }
     const V3 pelvis = bodies_[Pelvis].x;
     ++frame_;
     for (size_t k = 0; k < shapes_.size(); ++k) {
         const ShapePoint& s = shapes_[k];
         const uint64_t bit = k < 64 ? uint64_t(1) << k : 0; // SolveContacts applies every plane to shapes past 64
         const Body& b = bodies_[s.body];
-        V3 c = b.WorldPoint(s.local);
+        V3 c = centres[k];
         V3 vel = b.v + Cross(b.omega, c - b.x);
         double travel = 2.0 * dt * Len(vel); // k·dt·|v| with k = 2 (paper sec. 3.5)
         double reach = s.radius + params_.contactMargin + travel;
@@ -444,7 +539,7 @@ void Ragdoll::CollectPlanes(const World* world, double dt)
         double dist = Len(d);
         // fix F casts more rays per sphere: thin the long and slow ones (cost)
         if (dist > 1e-4 && ((k + frame_) % 2 == 0 || frame_ == 1)) {
-            double t = cast(pelvis, d * (1.0 / dist), dist + reach, bit, true);
+            double t = cast(pelvis, d * (1.0 / dist), dist + reach, bit, dist);
             bool blocked = t >= 0 && t < dist; // geometry strictly between pelvis and centre (same test as StartBehind)
             if (frame_ == 1 && blocked) {
                 ghost_ |= bit; // starts behind geometry (the death clip clipped into it): floor only until it's back
@@ -474,7 +569,8 @@ void Ragdoll::CollectPlanes(const World* world, double dt)
     }
     // A raised up-facing plane (furniture top) is infinite: it applies only to spheres with that surface straight below
     // them, or a body beside or sliding off a seat lies on air at seat height (LOG E). One down-ray per sphere.
-    std::vector<double> below; // surface height straight below each sphere, NaN if none
+    auto& below = below_;
+    below.clear(); // surface height straight below each sphere, NaN if none
     for (size_t i = 1; i < planes_.size(); ++i) {
         ContactPlane& pl = planes_[i];
         if (pl.n.y <= 0.7 || (pl.d - pl.n.x * pelvis.x - pl.n.z * pelvis.z) / pl.n.y <= floorY_ + 0.05) {
@@ -492,7 +588,7 @@ void Ragdoll::CollectPlanes(const World* world, double dt)
         }
         uint64_t mask = 0;
         for (size_t k = 0; k < shapes_.size() && k < 64; ++k) {
-            V3 c = bodies_[shapes_[k].body].WorldPoint(shapes_[k].local);
+            V3 c = centres[k];
             double y = (pl.d - pl.n.x * c.x - pl.n.z * c.z) / pl.n.y; // plane height at the sphere
             if (y <= floorY_ + 0.05 || std::fabs(below[k] - y) < 0.05) { // not raised, or really under this sphere
                 mask |= uint64_t(1) << k;
@@ -506,22 +602,15 @@ void Ragdoll::CollectPlanes(const World* world, double dt)
     // Opposed planes on ONE sphere that leave it no room (both faces of a thin wall a limb went through: the pelvis ray
     // finds one face, the limb's own ray the other) squeeze it every substep (LOG F). Keep the face the pelvis ray found
     // (the limb comes back to the body's side), else the one the centre is more in front of. The floor always stays.
-    std::vector<V3> centres;
-    std::vector<double> radii;
-    for (const ShapePoint& sp : shapes_) {
-        centres.push_back(bodies_[sp.body].WorldPoint(sp.local));
-        radii.push_back(sp.radius);
-    }
     opposedDrops_ += ResolveOpposedPlanes(planes_, centres, radii);
 }
 
 bool MergePlane(std::vector<ContactPlane>& planes, const ContactPlane& pl, size_t cap)
 {
     for (ContactPlane& o : planes) {
-        if (Dot(o.n, pl.n) > 0.99 && std::fabs(o.d - pl.d) < 0.02) {
+        if (o.dynamic == pl.dynamic && Dot(o.n, pl.n) > 0.99 && std::fabs(o.d - pl.d) < 0.02) {
             o.shapeMask |= pl.shapeMask; // the same surface, found by another sphere
             o.pelvisMask |= pl.pelvisMask;
-            o.dynamic = o.dynamic && pl.dynamic; // a static surface found here too keeps it static (kept next frame)
             return true;
         }
     }
@@ -535,11 +624,13 @@ bool MergePlane(std::vector<ContactPlane>& planes, const ContactPlane& pl, size_
 int ResolveOpposedPlanes(std::vector<ContactPlane>& planes, const std::vector<V3>& centres, const std::vector<double>& radii)
 {
     int drops = 0;
+    std::vector<size_t> act;
+    act.reserve(planes.size());
     for (size_t k = 0; k < centres.size() && k < 64; ++k) {
         const uint64_t bit = uint64_t(1) << k;
         const V3 c = centres[k];
         const double r = radii[k];
-        std::vector<size_t> act; // this sphere's planes (usually a handful)
+        act.clear(); // this sphere's planes (usually a handful)
         for (size_t i = 0; i < planes.size(); ++i) {
             if (planes[i].shapeMask & bit) act.push_back(i);
         }
@@ -548,13 +639,34 @@ int ResolveOpposedPlanes(std::vector<ContactPlane>& planes, const std::vector<V3
                 const size_t i = act[ii], j = act[jj];
                 ContactPlane& a = planes[i];
                 ContactPlane& b = planes[j];
-                if (!(a.shapeMask & bit) || !(b.shapeMask & bit) || Dot(a.n, b.n) > -0.9 || -(a.d + b.d) >= 2 * r) {
+                if (!(a.shapeMask & bit) || !(b.shapeMask & bit) || Dot(a.n, b.n) > -0.9 ||
+                    (Dot(a.n, c) - a.d) + (Dot(b.n, c) - b.d) >= 2 * r) {
                     continue;
                 }
                 bool aP = a.pelvisMask & bit, bP = b.pelvisMask & bit;
                 bool dropA = i != 0 && (aP != bP ? bP : Dot(a.n, c) - a.d < Dot(b.n, c) - b.d);
                 (dropA ? a : b).shapeMask &= ~bit;
                 ++drops;
+            }
+        }
+        // A curved surface can leave many obsolete tangent planes on a single sphere.
+        // Keep the floor and up to four other faces, favouring pelvis visibility and near contact.
+        if (act.size() > 5) {
+            auto priority = [&](size_t i) {
+                const auto& p = planes[i];
+                if (i == 0) return -2.0;
+                if (!(p.shapeMask & bit)) return 1e30;
+                if (p.pelvisMask & bit) return -1.0;
+                return std::abs(Dot(p.n, c) - p.d - r);
+            };
+            std::partial_sort(act.begin(), act.begin() + 5, act.end(), [&](size_t i, size_t j) {
+                double x = priority(i), y = priority(j);
+                return x == y ? i > j : x < y;
+            });
+            for (size_t i = 5; i < act.size(); ++i) {
+                auto& mask = planes[act[i]].shapeMask;
+                if (mask & bit) ++drops;
+                mask &= ~bit;
             }
         }
     }
@@ -590,7 +702,14 @@ double Ragdoll::ResidualTone(Group g) const
 
 double Ragdoll::Tone(Group g) const
 {
-    double base = ToneAt(zone_, g, time_);
+    if (Supported() && GroupOf(Seg(motion_.supportArm)) == g) {
+        const double age = time_ - motion_.supportStart;
+        return 0.38 * std::clamp((0.4 - age) / 0.15, 0.0, 1.0);
+    }
+    const bool recovery = CanRecover() && (motion_.steps || motion_.knee >= 0) && (g == GLegL || g == GLegR || g == GTrunk);
+    double base = (CanBalance() || recovery) ? MotionTone(g) : ToneAt(zone_, g, FadeTime(g, time_));
+    if (g == GHead && motion_.tuck > 0) base = std::max(base, motion_.tuck * 0.24);
+    if (g == GTrunk && motion_.roll != 0) base = std::max(base, std::abs(motion_.roll) * 0.08);
     if (g != GArmL && g != GArmR) {
         return base;
     }
@@ -648,11 +767,20 @@ void Ragdoll::UpdateCatch()
         return; // brace/release keep the last reach targets
     }
     const Body& chest = bodies_[Chest];
+    const bool predict = CanBalance();
     if (!reachOk_) { // latch the fall direction once it's clear (a momentary slowdown doesn't cancel the reach)
         V3 fall{chest.v.x, 0, chest.v.z};
         V3 fwd = Rotate(chest.q, chestFwdLocal_);
         fwd.y = 0;
-        if (Len(fall) > 0.2 && Len(fwd) > 1e-3 && Dot(Norm(fall), Norm(fwd)) > -0.3) {
+        // Predict a falling torso's time to ground. A rising torso should not reach behind itself.
+        const double height = std::max(0.0, bottom(Chest));
+        const double eta = (chest.v.y + std::sqrt(chest.v.y * chest.v.y + 19.62 * height)) / 9.81;
+        const bool imminent = predict && eta < 0.34 && chest.v.y < -0.25;
+        if (imminent) {
+            V3 lean = chest.x - bodies_[Pelvis].x;
+            fall += V3{lean.x, 0, lean.z} * 1.5;
+        }
+        if (Len(fall) > 0.2 && Len(fwd) > 1e-3 && (imminent || Dot(Norm(fall), Norm(fwd)) > -0.3)) {
             reachOk_ = true;
             fallDir_ = Norm(fall);
         } else {
@@ -670,6 +798,17 @@ void Ragdoll::UpdateCatch()
         const Body& U = bodies_[ua];
         // reach 45° forward-down along the fall, spread a little outward (DESIGN M4a)
         V3 d = fallDir_ + V3{0, -1, 0} + left * (ua == UpperArmL ? params_.catchSpread : -params_.catchSpread);
+        if (predict) {
+            // As the ground approaches, bend the elbow and aim the wrist just above it.
+            const V3 shoulder = U.WorldPoint(capsules_[ua].a);
+            const double side = ua == UpperArmL ? 1 : -1;
+            const bool rear = Dot(ChestForward(), fallDir_) < -0.3;
+            const double ahead = motion_.low ? 0.18 : rear ? 0.16 : 0.28;
+            V3 target = shoulder + fallDir_ * ahead + left * (side * params_.catchSpread * 0.32);
+            target.y = std::max(floorY_ + capsules_[fa].radius, shoulder.y - 0.42);
+            AimLimb(ua, target);
+            continue;
+        }
         V3 axis = Rotate(U.q, {0, 1, 0});
         Q want = FromTo(axis, Norm(d)) * U.q;
         sh.driveTarget = Conj(bodies_[sh.a].q) * want;
@@ -764,14 +903,19 @@ void Ragdoll::UpdateClutch()
     if (clutchArm_ < 0) {
         return;
     }
-    const Seg ua = Seg(clutchArm_), fa = Seg(clutchArm_ + 1);
+    AimLimb(Seg(clutchArm_), bodies_[woundSeg_].WorldPoint(woundLocal_));
+}
+
+void Ragdoll::AimLimb(Seg ua, V3 T)
+{
+    const Seg fa = Seg(ua + 1);
     Joint& sh = joints_[ua - 1];
     Joint& el = joints_[fa - 1];
     const Body& U = bodies_[ua];
     const Body& F = bodies_[fa];
     const V3 S = U.WorldPoint(capsules_[ua].a);
     const V3 E = F.WorldPoint(capsules_[fa].a);
-    const V3 T = bodies_[woundSeg_].WorldPoint(woundLocal_);
+
     const double L1 = Len(capsules_[ua].b - capsules_[ua].a), L2 = Len(capsules_[fa].b - capsules_[fa].a);
     V3 st = T - S;
     double d = Len(st);
@@ -814,8 +958,16 @@ double Ragdoll::ClutchDist() const
     return Len(bodies_[fa].WorldPoint(capsules_[fa].b) - bodies_[woundSeg_].WorldPoint(woundLocal_));
 }
 
-Zone PickZone(double u, const ZoneWeights& w, V3 push, V3 left)
+Zone PickZone(double u, const ZoneWeights& weights, V3 push, V3 left, bool critical, int critLimpPercent)
 {
+    ZoneWeights w = weights;
+    if (critical) {
+        const double chance = std::clamp(critLimpPercent, 0, 100) / 100.0;
+        if (u < chance || chance == 1) return Zone::Cns;
+        u = (u - chance) / (1 - chance);
+        if (w.torso + w.legs <= 0) w = ZoneWeights{};
+        w.cns = 0;
+    }
     double sum = w.cns + w.torso + w.legs;
     if (sum <= 0) {
         return Zone::None;
@@ -867,6 +1019,7 @@ void Ragdoll::SetHit(Zone zone, V3 push, double severity, bool clutch)
         return;
     }
     zone_ = zone;
+    motion_.initialLeft = LeftDir();
     clutchArm_ = -1;
     for (Seg f : {ForearmL, ForearmR}) { // the hands back (a reused ragdoll or a later SetHit; the clutch shortens one)
         selfCaps_[f].b = capsules_[f].b * (1 + params_.handFrac) - capsules_[f].a * params_.handFrac;
@@ -890,7 +1043,16 @@ void Ragdoll::SetHit(Zone zone, V3 push, double severity, bool clutch)
     }
     Seg hit = zone == Zone::Cns ? Head : zone == Zone::Torso ? Chest : zone == Zone::LegL ? ThighL : ThighR;
     if (zone != Zone::None) {
-        bodies_[hit].v += push * (params_.hitImpulse * std::clamp(severity, 0.0, 1.0));
+        const V3 delta = push * (params_.hitImpulse * std::clamp(severity, 0.0, 1.0));
+        bodies_[hit].v += delta;
+        motion_.chestSpeed = Len(bodies_[Chest].v);
+        // Turning about world up doesn't tip the torso. A large hit still takes
+        // priority over balancing even if its initial recoil quickly dissipates.
+        const V3 w = bodies_[Chest].omega;
+        motion_.recoil = zone == Zone::Torso && Len(delta) > 0.85;
+        motion_.tipping = motion_.recoil || Len({w.x, 0, w.z}) > 0.6 ||
+                          Len(bodies_[Chest].v - bodies_[Pelvis].v) > 0.85;
+        motion_.initialTip = motion_.tipping;
     }
 }
 
@@ -969,9 +1131,7 @@ void Ragdoll::Step(double dt, const World* world, const std::vector<StaticCapsul
             j.driveTarget = j.restTarget;
         }
     }
-    UpdateCatch();
-    UpdateClutch();
-    UpdateFence();
+    UpdateMotion(world, dt);
     const double kScale = std::pow(params_.massKg / 80.0, 4.0 / 3.0);
     bool toned = false;
     for (Joint& j : joints_) { // joint above segment j.b takes that segment's group
@@ -999,7 +1159,29 @@ void Ragdoll::Step(double dt, const World* world, const std::vector<StaticCapsul
         sp.angularDamping += extra;
     }
     // self-collision with the hands (selfCaps_); other ragdolls with the wrist-ended capsules_, as they see us
-    StepFrame(bodies_, joints_, shapes_, planes_, sp, dt, selfCaps_, selfPairs_, others ? *others : kNone, &capsules_);
+    auto solve = [&] {
+        StepFrame(bodies_, joints_, shapes_, planes_, sp, dt, selfCaps_, selfPairs_,
+                  others ? *others : kNone, &capsules_, &scratch_);
+    };
+    auto movable = [](const ContactPlane& pl) { return pl.dynamic && pl.shapeMask; };
+    const bool hasProps = std::any_of(planes_.begin(), planes_.end(), movable);
+    if (hasProps) beforeContacts_ = bodies_;
+    solve();
+    if (hasProps) {
+        // A thin moving object can trap a limb between incompatible faces.
+        // Retry just the solve, never the controller, clock or initial impulse.
+        constexpr double limit = 24.0;
+        for (size_t i = 0; i < bodies_.size(); ++i) {
+            const V3 v = bodies_[i].v, prev = beforeContacts_[i].v;
+            if (Dot(v, v) > limit * limit && Dot(v, v) > Dot(prev, prev)) {
+                bodies_ = beforeContacts_;
+                planes_.erase(std::remove_if(planes_.begin(), planes_.end(), movable), planes_.end());
+                ++contactRetries_;
+                solve();
+                break;
+            }
+        }
+    }
     for (Body& b : bodies_) { // spin cap instead of failing (DESIGN §7); NaN fails the Len test and stays for the check
         double w = Len(b.omega);
         if (w > params_.maxSpin) {
@@ -1010,6 +1192,25 @@ void Ragdoll::Step(double dt, const World* world, const std::vector<StaticCapsul
     if (CheckBlowUp()) {
         failed_ = true;
         return;
+    }
+    // Friction at an off-centre contact can turn forward travel into
+    // sustained spin. Limbs can counter-rotate and hide a fast torso turn
+    // in the whole-body average, so also damp excess yaw in the trunk.
+    if (params_.profile.adaptive && time_ < 1.0 && scratch_.touchedStaticSurface) {
+        const double drag = 1 - std::exp(-dt * 18);
+        constexpr double limit = 1.5;
+        LimitRotation(PredictedCentre(0), {0, 1, 0}, -limit, limit, drag);
+        for (Seg s : {Pelvis, Spine, Chest}) {
+            double& yaw = bodies_[s].omega.y;
+            yaw -= (yaw - std::clamp(yaw, -limit, limit)) * drag;
+        }
+    }
+    if (Supported()) {
+        // Use world-up angular velocity, not projected facing, which can flip
+        // 180 degrees just because the chest reaches the ground.
+        const double turn = TorsoYawRate() * dt;
+        motion_.supportTurn += turn;
+        if (Gripping()) motion_.gripTurn += turn;
     }
     calmTime_ = !toned && KineticEnergy() / params_.massKg < params_.sleepEnergyPerKg ? calmTime_ + dt : 0;
     if (calmTime_ >= params_.sleepTime || time_ >= params_.maxSimTime) {

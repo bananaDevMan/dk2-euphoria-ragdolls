@@ -359,6 +359,26 @@ int main()
         assert(!late.Extend(3.0f));
     }
 
+    // Repeated hits build fatigue. Recovery and stance remain bounded at both profile extremes.
+    for (unsigned id = 0; id < 40; ++id) {
+        MotionProfile profile = MotionProfile::For(id);
+        assert(profile.pace == MotionProfile::For(id).pace && profile.pace >= 0.9f && profile.pace <= 1.1f);
+        assert(profile.persistence == MotionProfile::For(id).persistence);
+        assert(profile.persistence >= 0 && profile.persistence <= 1);
+        assert(profile.strength >= 0.9f && profile.strength <= 1.1f);
+        Stumble s;
+        s.Push({0, 0, 1}, 1, 1, profile);
+        float first = s.Fatigue();
+        s.Step(0.1f);
+        assert(s.Fatigue() < first);
+        s.Push({1, 0, 0}, 1, 1, profile);
+        assert(s.Fatigue() > first && s.BodyVelocity().z > 0 && s.BodyVelocity().x > 0);
+        for (int frame = 0; frame < 480; ++frame) {
+            s.Step(1 / 60.f);
+            assert(Length(s.BodyOffset()) <= Stumble::kMaxBody + 1e-5f);
+        }
+        assert(!s.Active() && s.Fatigue() == 0);
+    }
     std::puts("test_stumble: ok");
     return 0;
 }

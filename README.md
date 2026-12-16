@@ -4,9 +4,8 @@ Physics-driven, Euphoria-style deaths and hit reactions. Cosmetic and client-sid
 gameplay are exactly the same as in the unmodded game. Only how bodies move changes.
 
 ## What it does
-- **Deaths:** killed humans collapse physically instead of playing a canned clip. Critical (one-shot) kills drop limp
-  on the spot. Other kills drop limp, crumple after a short hold, or buckle on the leg facing the shooter, in
-  proportions set by the Zone weights. The push from the shot depends on the weapon.
+- **Deaths:** killed humans collapse physically instead of playing a canned clip. Critical kills have a 30% chance
+  to drop limp by default. The rest crumple or buckle at the legs. The push from the shot depends on the weapon.
 - **Catch the fall:** falling bodies put their arms out toward the ground.
 - **Clutch the wound:** some torso and leg deaths keep a hand on the wound while they go down.
 - **Flinch and stagger:** living humans jolt away from hits. Sustained fire walks them backwards a few steps. Their real
@@ -35,9 +34,34 @@ gameplay are exactly the same as in the unmodded game. Only how bodies move chan
 ## Settings
 Esc menu → Modloader settings → **Euphoria Ragdolls**. Changes apply to the next body; no restart needed.
 - **On/off:** Ragdolls on death, Catch fall, Flinch on hits, Stagger on hits, Stumble when stunned.
+- **Adaptive reactions** is new in v1.4 and enabled automatically on fresh installs and upgrades from v1.3.
+  You can turn it off in the Modloader settings.
+  When enabled, repeated hits build temporary fatigue.
+  Each character has a consistent pace, strength and persistence. A tired character may stop
+  after a single recovery step. A persistent one may push once more through a planted hand
+  while the arms still have tension. During an upright torso collapse, a character
+  can take up to two recovery steps or sink to one knee, even while holding a wound. The torso leans
+  toward the supporting foot as the other leg moves. Turning in place still allows recovery.
+  A walking character can attempt a step while tipping if the torso is still close to upright.
+  If the hips keep dropping after the last step, the supporting knee can give way.
+  Low starts skip these reactions. Characters clutching a wound can draw the matching shoulder
+  inward, with a deeper bend for the thigh. When stagger is enabled, accumulated fatigue can
+  shorten the time the legs and trunk hold up during a fall.
+  With Catch fall enabled, a character can tuck their chin, turn a shoulder into a diagonal fall or
+  brace against a wall or desk. On diagonal falls, one hand can shield the head while the other
+  catches the body. A character may fold over a gripped desktop or bend at the hips and knees
+  against a wall behind them. After a missed forward reach, a free hand can also reach sideways.
+  A hand can slide down a wall and lets go if the surface disappears or the body
+  turns too far around a planted wrist. Contact with fixed surfaces slows rapid
+  spins during the first second of a fall. Moving
+  objects cannot be used for support. Two falling ragdolls can transfer momentum during contact. Settled
+  bodies stay still. An injured leg stays limp.
 - **Max simulating ragdolls:** how many bodies move at once. Older settled bodies freeze in place.
 - **Hit push:** how hard a killing bullet pushes the hit body part. 1 = realistic (scaled by the weapon).
-- **Zone weights:** for kills that aren't critical hits, how often bodies drop limp, crumple or buckle at the legs.
+- **Critical hit limp chance** sets the percentage of critical kills that drop limp. Set it to 100% to restore
+  the original behavior. The remaining critical kills split according to the torso and leg weights. If both
+  are zero, the mod uses their default ratio of 55 to 25.
+- **Zone weights** set the relative chances of limp, torso and leg reactions on non-critical kills.
 - **Joint realism:** keeps hips, spine and neck within human ranges. 200 = tested default.
 - **Muscle tone after death, Muscle fade time, Shoulder resistance, Relaxed arm pull:** how much the limbs resist after
   death, and how strongly dead arms drift to a relaxed pose (0 = off).
@@ -56,7 +80,15 @@ Multiplayer has not been tested and is not a goal.
 
 ## For developers
 - `ragdoll/`: the game-independent physics library (XPBD solver, skeleton, death reactions, flinch, stumble), with unit
-  tests in `tests/` and an offline test harness in `harness/` (`harness --check` runs every scenario).
+  tests in `tests/` and an offline test harness in `harness/`. Run `harness --check` for the standard scenarios,
+  `RD_ADAPTIVE=1 harness --check` to repeat them with adaptive reactions, and `harness --adaptive` for the
+  balance and surface contact scenarios at 30, 60 and 120 Hz. Run `harness --reactions` for knee drops,
+  posture, mirrored wound guards, disappearing supports and collisions between two moving bodies.
+  Run `harness --fatigue` for stagger carryover and `harness --settling` for prop contact retries,
+  disappearing platforms and natural sleep. Run `harness --landing` to compare persistence,
+  floor braces, head shielding and surface poses. Use `harness --handoff` to check the transition from animation
+  to physics, including backward pitch, saved pose, linear momentum and turns
+  beside a wall or desk.
 - `plugin/Plugin.cpp`: the thin dk2ml adapter (hooks, reading and writing bones, collision queries, settings).
 - `docs/FINDINGS.md`: what we verified about Door Kickers 2's internals (hook points, struct layouts, damage events,
   collision queries, physics objects). Offsets are for the build named in each section. Useful for any dk2ml mod.

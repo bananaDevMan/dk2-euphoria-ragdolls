@@ -34,6 +34,25 @@ static bool Finite(const std::vector<Body>& bs)
 
 int main()
 {
+    { // Stratified draws give exact counts without depending on a random seed.
+        const V3 left{1, 0, 0};
+        int limp = 0, torso = 0, legs = 0, normalLimp = 0;
+        for (int i = 0; i < 1600; ++i) {
+            const double u = (i + 0.5) / 1600;
+            Zone z = PickZone(u, {}, -left, left, true, 30);
+            limp += z == Zone::Cns;
+            torso += z == Zone::Torso;
+            legs += z == Zone::LegL;
+            normalLimp += PickZone(u, {}, left, left, false, 100) == Zone::Cns;
+        }
+        assert(limp == 480 && torso == 770 && legs == 350 && normalLimp == 320);
+        assert(PickZone(0, {}, left, left, true, 0) == Zone::Torso);
+        assert(PickZone(0.999, {}, left, left, true, 100) == Zone::Cns);
+        assert(PickZone(0.3, {1, 0, 1}, left, left, true, 30) == Zone::LegR);
+        assert(PickZone(0.9, {1, 1, 0}, left, left, true, 30) == Zone::Torso);
+        assert(PickZone(0.5, {1, 0, 0}, left, left, true, 30) == Zone::Torso);
+        assert(PickZone(0.5, {0, 0, 0}, left, left, false, 30) == Zone::None);
+    }
     SolverParams noGravity;
     noGravity.gravity = {0, 0, 0};
 
@@ -303,6 +322,25 @@ int main()
         assert((f[0].shapeMask & 1) && !(f[1].shapeMask & 1));
     }
 
+    { // A prop flush with a wall must not give its sphere a permanent wall contact.
+        std::vector<ContactPlane> pl = {{{1,0,0}, 0, 0, 1}};
+        assert(MergePlane(pl, {{1,0,0}, 0.005, 0, 2, true}, 3));
+        assert(pl.size() == 2 && pl[0].shapeMask == 1 && pl[1].dynamic && pl[1].shapeMask == 2);
+    }
+    // A slightly angled gap must give the same answer anywhere on the map.
+    for (double z : {-50., 0., 50.}) {
+        std::vector<ContactPlane> angled = {{{0,1,0},0}, {{1,0,0},-0.03,1,1},
+                                           {{-0.96,0,0.28},0.28*z-0.03,0,1}};
+        assert(ResolveOpposedPlanes(angled, {{0,1,z}}, {0.05}) == 1);
+        assert(angled[1].shapeMask == 1 && angled[2].shapeMask == 0);
+    }
+    {
+        std::vector<ContactPlane> dense = {{{0,1,0},0}};
+        for (int i=0; i<55; ++i) dense.push_back({{1,0,0}, -0.001*i, 0, 1});
+        dense[1].pelvisMask = 1;
+        assert(ResolveOpposedPlanes(dense, {{0,1,0}}, {0.05}) == 51);
+        assert(dense[0].shapeMask && dense[1].shapeMask && dense[51].shapeMask);
+    }
     // DESIGN M8: a shoulder-like ball joint swung toward its 60° cone meets resistance inside the 10° soft zone (slower
     // there than without it) and never passes the hard stop by more than a degree.
     {
